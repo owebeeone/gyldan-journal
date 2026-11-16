@@ -38,30 +38,51 @@ what a record means.
   every chunk. No journal records a byte order.
 - **JRN-5.** A journal belongs to one unit of a database: one part that is
   written independently of the rest, which is one handle. Its common header
-  carries that unit's UUID (CAT-17 of gyldan-catalog), given by the caller
-  when the journal is created. A journal names its unit by that UUID and in
-  no other way.
+  carries the logical database UUID, its own file UUID, that unit's UUID and
+  the list of direct parent unit/handle UUIDs, as gyldan-catalog defines.
+  The caller supplies the owning unit and its ancestry when the journal is
+  created. The logical database UUID names the related file set, not its
+  directory. The root unit has no parents and may use the database UUID as
+  its unit UUID. A first-build child has exactly one parent in the list;
+  multiple-parent handle inheritance is deferred. Catalogue validation
+  requires same-database ancestry, agreement across a unit's files and no
+  self or indirect cycle. A journal names its unit by its UUID and in no
+  other way; journal code neither interprets inheritance nor derives it from
+  record payloads.
+  Its common-header role identifies whether it is the root handle's journal
+  (CAT-25). Its catalogue-generated filename uses the database stem and a
+  journal extension distinct from mapped files (CAT-55, CAT-56); the stem
+  does not replace the unit or database UUID.
 - **JRN-6.** No frame at or before the end of a commit that has returned is
   ever removed or rewritten. Only two things are ever cut off a journal: a
-  torn end (JRN-43), and a commit whose sync failed (JRN-35). The chunks of
-  an aborted transaction stay in the journal for good. Open decision 2 is
-  about the one case in which a torn end cannot be told from a frame that a
-  commit had made durable.
+  torn suffix proved safe to remove (JRN-47), and a commit whose data sync failed
+  before its end-slot update began (JRN-35). The chunks of an aborted
+  transaction stay in the journal for good. Protecting acknowledged commits
+  takes priority over automatic recovery and the number of syncs.
 - **JRN-7.** A journal's history is kept for good. No committed transaction
   is ever removed from a journal, no journal is shortened, rewritten or
   compacted to save space, and nothing gyldan-journal offers deletes a
   journal file or puts a summary in the place of what it held.
+- **JRN-8.** It supplies the catalogue's journal kind-header reader (CAT-23).
+  In the first build a journal is one appendable file, so a valid journal
+  header reports a written lifetime and no closed-content checksum. The
+  reader validates the journal header without scanning frames or changing
+  bytes.
 
 ### The file
 
 - **JRN-10.** A journal file starts with the common header of gyldan-catalog,
-  with the kind `journal`, followed by the journal's own header.
+  with the kind `journal`, followed by the journal's own immutable header,
+  then the two mutable end-record slots of JRN-54.
 - **JRN-11.** The journal's own header says where this file stands in a chain
   of journal files: its place in the chain, the number of its first frame,
   and the UUID of the file before it. It also holds the version of the frame
-  format the file is written in.
-- **JRN-12.** After the header the file is a sequence of **frames**. Each
-  frame has a marker, the length of its payload, its number, and a checksum
+  format the file is written in. This predecessor is a file UUID in the same
+  journal stream, not a parent handle UUID. It remains journal-owned
+  chain metadata and is separate from common-header handle ancestry.
+- **JRN-12.** After the headers and end-record slots the file is a sequence
+  of **frames**. Each frame has a marker, the length of its payload, its
+  number, and a checksum
   over its header and payload. Frame numbers rise by one. The checksum is
   CRC-32C (BASE-31 of gyldan-base), computed with its own place in the
   frame's header taken as zero.
@@ -89,6 +110,7 @@ what a record means.
   gyldan-catalog), so this is the checksum that finds damage to a property of
   JRN-11 or JRN-18 when the header is read. Those properties are never
   changed once the file has its name.
+  The mutable end-record slots lie outside this header and its checksum.
 - **JRN-18.** The journal's own header also holds the version of the encoding
   its records are written in, as a number the caller gives when the journal
   is created. It is kept once, there, and in no frame and no record. The
@@ -135,18 +157,28 @@ what a record means.
   waiting for a sync. The number of buffered bytes at which a transaction's
   records are written is an option of the writer, 64 KiB unless given.
 - **JRN-31.** A commit writes the transaction's last records and its commit
-  chunk after every earlier chunk of the transaction, then syncs once.
-- **JRN-32.** A commit returns only when the sync has succeeded. Then the
-  transaction survives a power loss.
+  chunk after every earlier chunk of the transaction, then syncs the file.
+  Only after that data sync succeeds does it write the next end-record slot
+  naming this commit, then sync the file again. These are two ordered
+  durability barriers; a slot never names data whose sync has not succeeded.
+- **JRN-32.** A commit returns only after both syncs of JRN-31 have
+  succeeded. Its frames and the end record protecting them then survive a
+  power loss. A process can die after either sync and before returning, so
+  an end record proves durable data, not that the caller received success.
 - **JRN-33.** A rollback leaves no trace if nothing of the transaction was
   written, and writes an abort chunk if something was.
 - **JRN-34.** After any failed write the writer writes nothing more. The state
   of the file is not known until it is opened again.
-- **JRN-35.** After a failed sync at a commit, the outcome of that commit is
-  unknown and is reported as such, by its own named error. The writer then
-  cuts the file back to where that commit started and syncs, while the lock
-  is still held. A later successful sync is never taken as proof that the
-  failed one's bytes are durable.
+- **JRN-35.** After a failed data sync, before any end-slot update for that
+  commit, its outcome is unknown and is reported as such, by its own named
+  error. While still holding the lock, the writer cuts back to the file
+  length just before this commit began writing its final records and commit
+  chunk, then syncs the cut. This is not the start of the transaction's
+  earlier streamed records, and never removes an earlier acknowledged
+  commit. A later successful sync never proves the failed one's bytes were
+  durable. If the data sync succeeded but the end-slot write or second sync
+  fails, the outcome is still reported as unknown: the writer preserves all
+  frames, makes no further slot update or cleanup write, and stops.
 - **JRN-36.** One writer writes a journal at a time. The journal takes no
   lock itself. Its caller takes the writer's lock of the journal's unit,
   which is gyldan-files', before it opens the journal to write, and holds it
@@ -157,12 +189,13 @@ what a record means.
 - **JRN-37.** A transaction that is destroyed with neither a commit nor a
   rollback is rolled back as JRN-33 describes. If the writer has stopped, it
   writes nothing.
-- **JRN-38.** After a failed sync the writer has stopped: it refuses every
-  further begin, add and commit until the journal is opened again, whether
-  or not cutting the file back succeeded. The failed sync also covered record
+- **JRN-38.** After either failed sync the writer has stopped: it refuses
+  every further begin, add and commit until the journal is opened again, whether
+  or not permitted cleanup succeeded. A failed data sync also covered record
   chunks of other open transactions, which are not cut and whose durability
   no later sync can prove. If the cut or its sync fails, what is reported is
-  still that the commit's outcome is unknown.
+  still that the commit's outcome is unknown. A failed slot write stops the
+  writer too (JRN-34); it does not undo the successful data sync.
 - **JRN-39.** A record, or a commit body, that cannot fit in one payload is
   refused with a named error before any byte of it is written, and the
   transaction stays open. The writer never writes a frame whose payload is
@@ -172,10 +205,11 @@ what a record means.
   - it returns: the transaction is durable (JRN-32);
   - it is refused before any byte of the commit is written (JRN-39, JRN-71):
     the transaction is not committed, and is as it was before the call;
-  - an append or the sync of the commit fails: the outcome is unknown, and
-    is reported by the one named error of JRN-35. A failed append is unknown
-    as a failed sync is, because every byte of the commit may be in the
-    file, where a later reader would find the transaction committed.
+  - an append, an end-slot write or either sync of the commit fails: the
+    outcome is unknown, and is reported by the one named error of JRN-35.
+    A later reader may find the whole transaction committed. Even when its
+    data sync succeeded, the interrupted protection protocol is not
+    reported as a successful commit.
 - **JRN-81.** An append that fails while a record is being added (JRN-30)
   ends that call with the I/O error of gyldan-files. The transaction then
   has no commit in the journal and, the writer having stopped (JRN-34), can
@@ -196,9 +230,11 @@ what a record means.
     written again;
   - **damaged:** anything else. It is reported with where it starts and what
     was found.
-- **JRN-44.** A power loss during a commit that spans several frames is a torn
-  end, not damage. The rule that tells the two apart allows for good frames
-  of an unfinished commit lying after a bad one.
+- **JRN-44.** An incomplete multi-frame write outside the protected durable
+  prefix can be a torn end even when good frames follow a bad one. Power
+  loss never authorizes removing an acknowledged commit. If the surviving
+  evidence cannot distinguish an unfinished write from later damage to
+  acknowledged data, recovery refuses to write (JRN-55).
 - **JRN-45.** The outcome of a transaction can be asked of a reader by its
   UUID: committed, aborted, unfinished, or not known. A reader answers from
   what it has read. One that read the whole journal answers for every
@@ -208,8 +244,9 @@ what a record means.
   answer.
 - **JRN-46.** A frame is **sound** when its marker, its length, its checksum,
   its reserved bytes and its padding are all as JRN-12 to JRN-14 require.
-  The rule that tells a torn end from damage is applied at the first bytes
-  that are not the next sound frame:
+  Missing or bad bytes within the protected durable prefix are damage.
+  Beyond that prefix, the following frame rules apply at the first bytes
+  that are not the next sound frame, subject to JRN-55:
   - a sound frame in that place whose number is not the next one is damage,
     even when nothing follows it;
   - bytes that are not a sound frame, with no sound frame anywhere after
@@ -219,9 +256,10 @@ what a record means.
     of its transaction (JRN-21). If one is, a committed transaction lies
     beyond the bad bytes, and that is damage.
 - **JRN-47.** Reading never changes the file. A torn end is cut off only by a
-  writer, at the end of the last good frame, and the cut is made durable
-  before anything is appended. A damaged journal is never cut and never
-  opened to write.
+  writer, at the end of the last good frame, after establishing that the cut
+  preserves every acknowledged commit. The cut is made durable before
+  anything is appended. Damage or uncertainty about the safe cut leaves the
+  file unchanged and refuses opening to write.
 
 ### Opening
 
@@ -230,11 +268,33 @@ what a record means.
 - **JRN-51.** To that end the journal records, durably and in a place that is
   checked and never simply trusted, where its last commit ended, which
   transaction that commit ended (JRN-62), and where reading must resume.
+  This record protects the durable prefix as well as accelerating opening.
 - **JRN-52.** The point to resume from is the first frame of the earliest
   transaction still open. Chunks of an open transaction can lie before the
   end of the last commit.
-- **JRN-53.** If that record cannot be trusted, the whole journal is read. The
-  result is the same.
+- **JRN-53.** If the end record cannot be trusted, a full scan can establish
+  which transactions remain readable. It cannot in general reconstruct a
+  lost acknowledgement boundary or prove that a bad suffix is safe to cut.
+  Such uncertainty is a named recovery refusal (JRN-55), not permission to
+  discard bytes. Scanning alone does not promise the same recovery result
+  as a trusted end record.
+- **JRN-54.** The end record occupies two reserved slots near the front of
+  the journal, in its own metadata outside the common header. Each slot
+  carries a sequence number and a checksum; updates write the slots in turn
+  using the bounded write of FILES-17 and the ordering of JRN-31. A slot
+  checksum checks that record; the ordered data sync establishes the
+  durability of the commit it names. Slot fields are validated separately
+  from the referenced frames. A valid record whose end lies beyond the file
+  or whose referenced frames are damaged is evidence of damage, not a
+  reason to ignore it and select an older record.
+- **JRN-55.** Recovery never truncates bytes that may belong to an
+  acknowledged commit. If a slot is damaged or missing, an older valid slot
+  alone does not establish that no newer commit was acknowledged. When a
+  safe boundary cannot be established, opening to write is refused with the
+  named reason `untrusted_commit_boundary`, without changing the file. If
+  recovery can safely restore an end record, it first validates and makes
+  the covered data durable, then writes and syncs that record. Readable
+  bytes alone are not proof of durability.
 
 ### Positions
 
@@ -262,7 +322,9 @@ what a record means.
     that does not match; reserved bytes or padding that are not zero; a
     number that is not the next one;
   - for a chunk: the cases of JRN-24;
-  - for a header: the cases of JRN-15.
+  - for a header: the cases of JRN-15;
+  - for recovery: an untrusted commit boundary (JRN-55), distinct from a
+    confirmed damaged frame.
 - **JRN-71.** A call that the state of a writer or of a transaction does not
   allow is refused with a state error that names which: a transaction used
   after its commit or rollback; a transaction begun under a UUID that is
@@ -307,7 +369,8 @@ struct JournalHeader {          // the journal's own part, after the common head
 };
 
 // JRN-16: made through the catalogue, which names the file and writes the common header.
-// The common header carries the journal's unit (JRN-5).
+// The common header carries logical database/file/unit identities and the
+// direct parent-unit list (JRN-5); JournalHeader::previous_file is separate.
 template<files::Folder Folder>
 catalog::Created create_journal(catalog::Catalog<Folder>&, const catalog::CommonHeader&, const JournalHeader&);
 
@@ -330,6 +393,7 @@ enum class Misuse {                                                             
 };
 enum class Oversize { record, commit_body };                                         // JRN-39
 enum class Beyond { nothing_more, more, journal_is_shorter };                        // JRN-61
+enum class RecoveryFault { untrusted_commit_boundary };                              // JRN-55
 
 struct CommittedTransaction {
     TransactionId id;
@@ -361,7 +425,8 @@ class JournalWriter {
 public:
     // JRN-36: `held` is the writer's lock of the journal's unit, taken by the caller
     // and never owned or released here.
-    // JRN-50; cuts a torn end (JRN-47); throws JournalRefused, JournalDamaged.
+    // JRN-50; cuts only a proven safe torn end (JRN-47).
+    // Throws JournalRefused, JournalDamaged, JournalRecoveryRefused.
     static JournalWriter open(File file, const Lock& held, WriterOptions = {});
 
     const JournalHeader& header() const noexcept;           // JRN-11, JRN-18
@@ -388,7 +453,11 @@ public:
     Found found() const noexcept;
     JournalPosition at() const noexcept;
 };
-class CommitOutcomeUnknown : public files::IoError {};       // JRN-80: a failed append or a failed sync of a commit
+class JournalRecoveryRefused : public std::runtime_error {
+public:
+    RecoveryFault fault() const noexcept;
+};
+class CommitOutcomeUnknown : public files::IoError {};       // JRN-80: append, slot write or either sync failed
 class JournalStateError    : public std::logic_error  { public: Misuse misuse() const noexcept; };
 class TooLarge             : public std::length_error { public: Oversize which() const noexcept; };
 ```
@@ -400,15 +469,25 @@ its `LockBusy`.
 
 All on a file in memory, and a selection again on disk.
 
+- Common-header handoff: a root with an empty parent list and a unit UUID
+  equal to its logical database UUID; a child with one parent; and distinct
+  file UUIDs for both. Preserve the catalogue's ancestry validation results
+  for a foreign, missing, inconsistent or cyclic parent relation. A child's
+  first journal file still has no previous file: its parent handle does not
+  fill JRN-11's file-chain field. No record payload is read to discover this
+  ancestry (JRN-5, JRN-11).
 - Round trip: transactions of every size, interleaved, read back exactly,
   each with its commit's body. Among them a transaction with no records, a
   commit with an empty body and a record of no bytes (JRN-25).
-- A power loss at every byte of a multi-frame commit: each gives a torn end
-  and the committed prefix, never damage, never a lost commit (JRN-44).
+- A power loss at every byte of a multi-frame commit, both syncs and the
+  slot write: acknowledged commits are never lost. A provably unfinished
+  suffix is torn; ambiguous recovery refuses without changing bytes
+  (JRN-44, JRN-55).
 - A journal cut at every byte, then opened to write: the file is cut back to
-  the end of its last good frame, a new transaction commits, and reading
-  gives the earlier commits followed by the new one, with a clean end. Again
-  on disk, where the commit that was cut off stays unfinished (JRN-47).
+  the end of its last good frame only when that cut is proved safe. Then a
+  new transaction commits and reading gives the earlier commits followed
+  by the new one. A cut into protected data is damage; an ambiguous cut is
+  refused without mutation. Repeat selected cases on disk (JRN-47).
 - Each case of JRN-46: bad bytes at the very end; bad bytes followed by
   frames of an unfinished commit; bad bytes followed by a whole committed
   transaction; a sound frame with the wrong number at the very end.
@@ -423,10 +502,12 @@ All on a file in memory, and a selection again on disk.
   is sound and only the chunks are wrong.
 - Each case of JRN-15 refused by name, by the reader and by the writer, with
   no transaction given. A file cut inside its header is one of them.
-- A failed append and a failed sync at every point of a commit: JRN-34 and
-  JRN-35. Each is reported as an unknown outcome (JRN-80). After each, the
-  writer refuses every further call (JRN-38), and the journal opens again to
-  its committed prefix, with or without the commit that failed.
+- A failed append, slot write, first sync and second sync at every point of
+  a commit: each reports unknown outcome and stops the writer. Only a
+  failed data sync permits commit-start cleanup. A failed slot write or
+  slot sync preserves every frame and makes no further write. Reopening
+  either establishes a safe committed prefix or refuses without mutation
+  (JRN-34, JRN-35, JRN-38, JRN-80).
 - A failed append while a record is added: the call fails with the I/O
   error, and no later reading gives that transaction as committed (JRN-81).
 - After any run of commits, rollbacks, failed commits and openings to write,
@@ -441,8 +522,17 @@ All on a file in memory, and a selection again on disk.
 - A UUID used again after its transaction ended (JRN-26).
 - Opening a long journal reads a bounded number of bytes (JRN-50), counted on
   the file in memory.
-- The record of JRN-51 damaged in every way: opening falls back to reading
-  the whole journal and gives the same result.
+- Corrupt or remove either end slot and both, including the newest slot
+  after a successful commit. Full scanning never silently converts a lost
+  protected boundary into permission to truncate (JRN-53, JRN-55).
+- A valid end record pointing past EOF or to a damaged final commit reports
+  damage; opening does not fall back to an older record and truncate it.
+- Record operation order: data sync succeeds before the new slot is
+  written; the slot sync succeeds before commit returns. Recovery restores
+  a slot only after validating and syncing the data it names.
+- End-record updates alternate between the two slots of JRN-54. A partial
+  write changes neither the other slot nor any frame, and the sequence
+  number and checksum are checked before a slot is considered for use.
 - The outcome of a transaction asked of a reader of the whole journal and of
   one opened from a later position (JRN-45).
 - A kept position asked about on a journal that ends there, one that runs
@@ -476,34 +566,28 @@ Choices that need no further decision.
 - **A journal is one file.** Its header keeps the properties of JRN-11 so that
   splitting a journal can be added.
 - **The largest payload is 64 MiB.**
+- **The end record stays in the journal.** Two alternating slots are used
+  (JRN-54), with bounded writes in gyldan-files (FILES-17). No separate
+  end-record file is required.
+- **Acknowledged commits are protected.** The first build uses two ordered
+  syncs: commit data, then its end record, before returning success. Damage
+  within a protected prefix is never treated as a torn write. If recovery
+  cannot prove truncation safe, it refuses and preserves the bytes. This
+  protection takes priority over reducing syncs or recovering automatically.
 
 ## Deferred
 
 Not in the first build. Each is an addition that can be made later without
 undoing what is built first.
 
-- **One sync shared by commits that arrive together.** In the first build
-  each commit syncs (JRN-31). When it is added, no commit returns before the
-  sync that covers it (JRN-32).
+- **Durability barriers shared by commits that arrive together.** In the
+  first build each commit uses JRN-31's two barriers. Sharing them must
+  preserve their ordering, and no commit may return before its data and
+  protecting end record are both durable (JRN-32).
 
 ## Open decisions
 
-1. **How the end is recorded** (JRN-51). Proposed: two slots near the front
-   of the file, written in turn, each with a sequence number and a checksum;
-   opening takes the newer one that checks. The alternative is a small file
-   beside the journal. Each needs something the `File` concept of
-   gyldan-files does not offer: the first, writing bytes at an offset of a
-   file, within its length; the second, replacing a small file in one step.
-   Whichever is chosen, gyldan-files gains that operation, and its file in
-   memory tracks what of it is durable. Which operation that is is open
-   decision 1 of gyldan-files, and the two are settled together.
-2. **A last frame that was made durable and damaged afterwards.** The bytes
-   alone cannot tell it from a write that never finished (JRN-46), so a
-   writer would cut it off and a commit that had returned would be lost
-   without a word. The options:
-   - cut it off as a torn end, as the bytes say;
-   - report damage whenever bad bytes lie before the end of the last commit
-     that the record of JRN-51 names, and never cut there. The answer then
-     depends on that record being trusted, which qualifies JRN-53, and on
-     the record naming only a commit that has returned, which bears on
-     decision 1.
+No policy decision remains on end-record location or acknowledged-commit
+protection. Slot selection, crash recovery and the opening-cost bound still
+require implementation evidence; they must satisfy JRN-6 and JRN-31 through
+JRN-55 without silently weakening those requirements.

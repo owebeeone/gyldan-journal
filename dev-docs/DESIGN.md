@@ -1,445 +1,413 @@
 # gyldan-journal design
 
-Status: 16 November 2026. Design proposal for the first build, grounded in
-[REQUIREMENTS.md](REQUIREMENTS.md). Exact type and wire-format spelling is
-proposed. The recovery/fast-open conflicts below are explicit acceptance gates,
-not claims that incompatible requirements have been implemented together.
+Status: 16 November 2026. First-build design reconciled with
+[REQUIREMENTS.md](REQUIREMENTS.md). New type, method and byte-layout spelling
+below is proposed. The recovery and opening-cost proof obligations remain
+explicit; this document does not claim implementation or runtime validation.
 
-## Responsibility and scope
+## Responsibility and implementation boundary
 
-This repository owns an ordered, transactional byte log: framing, transaction
-chunks, checksums, append outcomes, durable commit, recovery positions and tail
-classification. A journal belongs to one independently written unit. It knows
-neither the model carried by its records nor the segments derived from them.
+This repository owns an ordered transactional byte log: framing, buffering,
+transaction assembly, CRC-32C checks, append outcomes, durable commit, saved
+positions and tail classification. Records and commit bodies are opaque bytes.
+It knows no model, segment, generation or derived-state representation
+(JRN-1, JRN-2).
 
-Production dependencies are `gyldan-base`, `gyldan-files` and `gyldan-catalog`.
-Core encodes logical records; shared decides which journals exist, obtains the
-unit lock, applies records and publishes a database state. This library does
-not include either component. Its tests use GoogleTest and `gyldan-testing`.
+Production dependencies are base for semantic quantities, UUIDs and CRC-32C;
+files for file I/O, held-lock proof and process identity; and catalog for
+common-header encoding, identity validation and staged creation. Tests use
+GoogleTest and testing's memory/fault worlds. Core encodes logical records;
+shared supplies transactions, holds the unit writer lock, replays records and
+publishes database state. Neither is a journal dependency.
 
-An implementation agent may implement this repository's headers, tests and
-build integration against agreed provider contracts. Changes to another member,
-requirements, external dependencies or workspace configuration require separate
-scope. This document changes documentation only.
+An implementation agent may change journal headers, tests and local build
+metadata. Other repositories and external dependencies are reference-only
+unless separately authorized. This design pass changes documentation only.
+No rotation, compaction, reclamation, record fragmentation, cryptographic
+hashing or persistent transaction index belongs to the first build.
 
-There is one file per journal in the first build. The immutable header retains
-chain fields for later splitting, but no rotation, compaction, reclamation or
-snapshot mechanism is introduced. General journal clients may interleave open
-transactions even though the shared database normally has one open transaction
-per unit. The library must test the general case.
+## Collaborators and public contracts
 
-## Collaborators and contract ownership
-
-| Provider or consumer | Contract |
+| Collaborator | Journal's use and ownership boundary |
 | --- | --- |
-| Base | Named byte counts/offsets, UUID values, exact-width big-endian fields, incremental CRC-32C and SHA-256. No raw integer parameter standing for a position/count. |
-| Files | Read/length/append/sync/truncate; proposed `MutableFile::write_at` for fixed end slots; a unit lock lease, partial-write failures and sync-poison semantics. |
-| Catalog | Common identity/header codec, kind-header/body offset, unit owner in role metadata, staged creation, exact file lookup and the unit's lock filename. |
-| Shared | Supplies unique transaction identities and already-encoded records, owns lock acquisition and model replay, stores an opaque journal position with each derived generation. |
-| Engine through shared adapter | A prepared candidate mark can be installed in an unpublished descriptor before the durability callback; engine has no journal dependency. |
+| Base | Named byte counts, offsets, frame/chunk counts, UUID values, big-endian fields and CRC-32C. No cryptographic digest appears in the journal. |
+| Files | File length, bounded reads, append, positional write, sync and truncate; a caller-held unit lock and injectable process identity. FILES-17 supplies end-slot writes through the ordinary File concept. |
+| Catalog | Logical database/file/unit identities, direct parent-unit lists, common-header codec, kind-header offsets, staged naming/creation and ancestry diagnostics. |
+| Shared | Caller-chosen transaction UUIDs and opaque payloads; lock lifetime, model replay, instance selection and durable-before-visible publication. |
 
-See [files design](../../gyldan-files/dev-docs/DESIGN.md),
-[catalog design](../../gyldan-catalog/dev-docs/DESIGN.md) and the shared
-[dependency contracts](../../dev-docs/DEPENDENCY_CONTRACTS.md). The catalog's
-layout accessor determines where the journal header ends; this document does
-not restate common-header bytes or checksums. End slots lie after the complete
-header and are excluded from its immutable checksum.
+`JournalReader` exposes header information, committed iteration, observed
+outcomes and the no-frame `beyond` comparison. `JournalWriter` exposes header,
+health, `begin`, the last durable position and its transaction UUID. A
+`JournalTransaction` exposes `add`, `commit` and `rollback`. Exact class and
+method spellings remain the requirements' proposed interface.
 
-The caller may transfer an acquired lock lease into the writer or lend a
-nonforgeable scoped proof. The journal never reacquires the same lock that
-shared already holds. The lease outlives every writer operation and prepared
-commit. Separate transaction handles share one writer session and are serialized
-inside it; interleaving is a sequence of operations, not concurrent writes to
-one file descriptor.
+There is no prepared future-position API. ENG-33 stores the journal's prior
+durable position and last committed identity in a candidate state; ENG-36
+separately stores that state's own transaction UUID, chosen before writing.
+Shared later compares those facts with JRN-62's position and last-commit UUID.
+A candidate state never needs to predict its own commit endpoint or encode
+journal internals. `commit` returns the actual durable endpoint after both
+required syncs.
+
+### Lock and lifetime ownership
+
+The caller acquires the unit writer lock before opening a writer and keeps
+it held for the writer's entire lifetime. The writer borrows a const proof of
+that hold; it never acquires, releases or owns the lock (JRN-36). No transferred
+lock lease or nested acquisition is part of this contract. The same held lock
+can guard the caller's engine and mapped work.
+
+Transaction handles retain their shared writer state, but the caller's held
+lock must outlive that state and every transaction handle. Calls on one writer
+are serialized; interleaving transactions means ordered operations on that
+writer, not simultaneous unsynchronized appends. Read callbacks borrow byte
+views only for the callback duration; returned transaction values own their
+records and commit body.
+
+### Common header and handle ancestry
+
+Catalog creates each journal with logical database UUID, file UUID, owning
+unit/handle UUID, role and direct parent-handle list. The logical database UUID
+identifies the related file set, not the directory. All files of one handle
+agree on its parents. The root list is empty and its unit UUID may equal the
+database UUID. A first-build child has one parent in the same database;
+multiple-parent handle inheritance is deferred. Catalogue owns consistency,
+missing/foreign-parent and cycle diagnostics. Journal preserves those facts
+without decoding model records or implementing inheritance.
+
+JRN-8 supplies a pure journal kind-header reader to each catalogue instance.
+It validates the immutable kind header and reports a written lifetime with
+no closed-content checksum in the first build. It scans no frame and changes
+no byte. Shared supplies the reader; catalog gains no reverse dependency.
 
 ## Internal modules
 
-| Proposed header | Responsibility |
+| Proposed header group | Responsibility |
 | --- | --- |
-| `types.h` | Journal-owned semantic quantities, identities, positions, outcomes and errors. |
-| `format.h` | Versioned journal header, frames, chunks and end-slot encoding; exact size checks. |
-| `transaction_digest.h` | Domain-separated incremental record-chunk hashing. |
-| `scanner.h` | Bounded frame parsing, transaction assembler and committed-transaction visitation. |
-| `checkpoint.h` | Slot validation, checkpoint selection and fallback policy. |
-| `writer.h` | Buffered transactions, prepare/commit state machine and writer health. |
-| `recovery.h` | Tail classification and truncation plan; mutation requires writer lock. |
-| `testing/conformance.h` | Reusable file-world fault and format fixtures. |
+| `types.h` | Semantic quantities, opaque positions, health/outcome enums and structured errors. |
+| `format.h` | Journal header, frames, chunks and end-slot codecs; size/overflow validation. |
+| `scanner.h` | Frame order, active transaction assemblies, committed iteration and diagnostic tail analysis. |
+| `writer.h` | Buffering, interleaved active transactions, commit/rollback and stopped state. |
+| `checkpoint.h`, `recovery.h` | Alternating end slots, protected-prefix evidence, resume points and safe truncation. |
+| `testing/conformance.h` | MemoryFile format, lifetime, failure and recovery fixtures. |
 
-Collaborators are template parameters. There are no OS calls or platform
-conditionals here. All control-flow bodies in implementation code are braced;
-syntax-aware checks include every source, including files inactive in a local
-build. Exact header boundaries are local choices, not a public API obligation.
+All collaborators are substitutable template parameters. OS behavior comes
+only through files. New control-flow bodies are braced, and fast syntax-aware
+checks inspect all source branches without claiming every platform was built.
 
 ## Persistent representation
 
 ### Journal header
 
-Catalog creates a file of kind `journal` with the database identity, physical
-file identity and opaque unit owner/role. Its journal kind header contains a
-logical `StreamId`, format version, chain place, first frame number, optional
-previous physical file UUID, end-slot layout and first-frame offset. A new
-logical journal gets a new stream UUID from the caller. An independent folder
-copy retains its logical stream and frame bytes while the catalog gives its
-writable physical file a new `FileId`. Stream identity is not database-family
-lineage and does not combine copies across folders.
+Catalog's immutable common header precedes the immutable journal kind header.
+The kind header contains its chain place, first frame number, optional previous
+file UUID, frame-format version and opaque record-encoding version. Its own
+CRC-32C covers every encoded kind-header byte before that checksum (JRN-17).
+The common-header checksum does not protect kind bytes. Mutable end slots lie
+after these headers and outside their checksums.
 
-The first-build chain place is the first one and the previous file is absent.
-All future offsets are checked for overflow, alignment, containment and minimum
-sizes before allocation or I/O. Persistent stream positions use offsets relative
-to the first frame, so changing a copied file's header length cannot invalidate
-an immutable generation's saved mark.
+The first build has one file per journal. Its chain place is first and
+`previous_file` is absent, including for a child handle's first journal file.
+That field names a previous file of this journal stream, whereas the common
+parent list names handles. Neither substitutes for the other. No additional
+stream UUID is required: the common file and unit identities already identify
+the first-build file. Future splitting is deferred with JRN-11's fields retained.
 
-The journal header is immutable and checksummed by a journal-owned checksum
-over its explicitly encoded bytes; the common header retains its own catalog
-checksum. Unknown major format is refused. A recognized major's higher minor
-may add explicitly length-delimited ignorable header fields. Unknown frame or
-chunk semantics are not silently skipped.
+Header decoding checks family/kind, supported format, bounded stated length,
+checksums, identities and required zero fields before reading any frame.
+Journal-specific failures use named JRN-15 reasons; common-header failures
+preserve catalogue diagnostics. A truncated or refused header yields no
+transactions. The record-encoding version is returned unchanged even when
+journal code has no knowledge of its meaning (JRN-18).
 
-### Frame format proposal
+Creation delegates final naming, common-header writing and complete durable
+installation to catalog. Journal supplies only its own header and reserved
+end-slot area. Common headers and the immutable kind header are never rewritten
+once named. Interrupted creation must never expose a partially initialized
+journal as a valid listed file.
 
-A frame begins on an eight-byte boundary. The proposed fixed header is
-32 bytes: eight-byte marker, eight-byte payload length, eight-byte frame number,
-four-byte CRC-32C, and four reserved zero bytes. The CRC is over the encoded
-header with its checksum field zeroed, followed by exactly the payload. Zero
-padding up to the next eight-byte boundary is checked separately. Numeric
-fields are big-endian, independent of the host. These exact widths and marker
-bytes are journal-owned versioned format choices, not copied into consumers.
+### Frame and chunk encoding
 
-Frame numbers advance by one without wrapping. Payload length is at most
-64 MiB, including chunk metadata. A larger length is damage; it never drives
-an unchecked allocation. Header truncation, payload truncation, checksum
-mismatch, bad padding, unknown kind, frame-number discontinuity and overflow
-are distinct diagnostic reasons with byte/frame positions.
+A proposed frame header is 32 bytes: marker, payload length, frame number,
+CRC-32C and reserved zero bytes. Exact widths are journal-owned format choices.
+The CRC covers the frame header with its checksum field treated as zero and
+the payload. Frames begin on eight-byte boundaries; alignment padding and
+reserved bytes are zero and checked separately. Every numeric field is
+big-endian (JRN-4, JRN-12 through JRN-14).
 
-### Chunks and records
+Payload is limited to 64 MiB, including chunk metadata. Each chunk contains a
+transaction UUID, its ordinal within that transaction and one of three kinds:
+records, commit or abort. A records chunk carries whole length-delimited
+records. Records do not span payloads. The writer packs records up to its
+buffer threshold, default 64 KiB, or emits a larger fitting record in a chunk
+of its own. The threshold controls buffering, not the maximum payload.
 
-Every chunk contains transaction UUID, chunk kind and that transaction's
-chunk ordinal. Three kinds are supported: records, commit and abort. Records
-chunks contain a sequence of length-delimited record fragments. Each fragment
-names its record ordinal, total logical length and fragment offset, so a
-logical record may span frames without treating the 64 MiB frame limit as a
-new maximum record size. The writer normally flushes a smaller configurable
-buffer; a buffer threshold is not a format limit.
+A record or commit body that cannot fit with its required envelope in one
+payload is refused as `TooLarge` before any byte of it is written. The
+transaction remains open and its previous work remains usable (JRN-39).
+Validate lengths and overflow before allocation, buffer mutation or I/O. An
+empty record remains a distinct zero-length entry; a transaction with no
+records and an empty commit body are both valid.
 
-Fragments must cover each record exactly once, in order, with no overlap,
-hole, duplicate start or trailing fragment. A reader enforces total-size and
-host-allocation limits before assembling the proposed vector-returning API.
-A streaming visitor is an additive interface for large records; resource
-failure is not journal damage.
+The commit chunk carries the number of records chunks and the opaque commit
+body. It carries no hash. Frame numbering, CRC-32C, chunk ordinals and the
+records-chunk count establish the required consistency checks. No transaction
+or prefix digest is computed or persisted (JRN-19, JRN-21). A sound frame
+containing malformed chunk bytes, an unexpected ordinal or the wrong commit
+count is damage and ends ordinary reading at that point (JRN-24).
 
-For each transaction, SHA-256 consumes a domain/version prefix, transaction
-UUID, and the exact canonical bytes of each records chunk in ordinal order.
-The commit chunk carries the number of records chunks, their digest and the
-opaque commit body. The commit chunk itself is excluded from that digest;
-its own frame CRC protects its envelope. Commit-body size must fit the
-remaining payload space and is checked before preparation mutates state.
-Adding commit-body fragmentation later would be an explicit format change.
+## Writer and transaction state
 
-The chunk ordinal, fragment checks and hash catch omissions, duplicates and
-reordering independently of global frame numbering. The reader delivers a
-transaction only after validating all of its chunks and its commit. Records
-are delivered in addition order; transactions are delivered in commit order.
-An abort removes the transaction's assembly state. No commit means no model
-change, even when its records were made durable by another transaction's sync.
+Writer health is `healthy` or `stopped`. A transaction is open until it commits
+or rolls back, or the stopped writer prevents any further work. The writer
+retains only active transactions and bounded checkpoint metadata; it keeps no
+historical UUID set. Each active entry holds the next chunk ordinal, records
+chunk count, buffered whole records and first emitted frame/offset.
 
-## Runtime state and public behavior
+`begin(id)` refuses an ID already active in this writer. A UUID may be reused
+after its previous transaction ends: the reader accepts ordinal zero as the
+start of the next transaction under that UUID. A later nonzero start is out
+of place. Outcome lookup reports the latest observed transaction with that
+UUID, not a duplicate-identity error (JRN-23, JRN-26). Core's fresh attempt UUID
+rule is a caller contract, not a journal history scan.
 
-The writer has `healthy` and `stopped` health. Each active transaction is
-`buffering`, `prepared`, `committed`, `aborted` or `invalidated`. These are named
-states, not sentinel integers. A writer maintains only its currently open
-transactions and the bounded format/checkpoint state, not all historical UUIDs.
+`add(record)` copies/consumes the input before return, emits buffered records
+when the threshold is reached and does not sync. Any append failure stops the
+writer. If it occurred during `add`, that transaction has no commit and can
+never receive one from the stopped writer: raise the files I/O error, with a
+known non-commit (JRN-81). This differs from a failed append during commit.
 
-`begin(id)` rejects an ID already active in that writer. Global uniqueness is
-the caller's obligation; the journal does not scan history to enforce it.
-Reusing a completed ID makes `outcome_of(id)` ambiguous. A full verification
-scan reports duplicate identities as malformed input rather than choosing one
-outcome. This is a caller-contract diagnostic, not a history-sized writer map.
+`rollback()` writes no bytes if nothing was emitted for that transaction;
+otherwise it emits an abort chunk. No sync is required solely for rollback.
+Lost abort bytes leave the earlier records unfinished, still without a commit.
+Destroying an open transaction performs this rollback when safe. Destruction
+cannot throw; an I/O failure stops the writer and leaves whatever unfinished
+records survived. A stopped writer writes nothing on rollback or destruction;
+local cleanup never asserts that an uncertain commit was undone (JRN-37).
 
-`add(record)` consumes/copies the input before returning. Caller buffers need
-not outlive the call. It updates private fragment/digest state and flushes
-complete record chunks when the buffer fills. It does not sync. A transaction
-handle owns the writer session strongly enough to prevent dangling references,
-but cannot outlive its lock lease. Every use checks its epoch and terminal state.
+### Process identity
 
-`rollback()` has no disk effect if no chunk was emitted. Otherwise it appends
-an abort chunk; no new durability barrier is required merely to abandon an
-uncommitted transaction. If that abort disappears in a crash, earlier records
-remain unfinished and still have no effect. Destruction cannot throw; a
-destructor that cannot safely append leaves an unfinished transaction and
-stops the session if an I/O failure occurred. Explicit rollback reports errors.
+A writer captures the injected process identity at open. Every public writer
+and transaction call checks it before reading, writing or inspecting file
+state; mismatch raises the named opened-before-fork state error (JRN-90).
+This includes queries such as header, health and position. Proposed signatures
+must allow that refusal: illustrative `noexcept` annotations cannot suppress
+this required check. Child-process destruction writes no abort, cut or sync,
+and releases no lock because journal owns none. Reader behavior after fork is
+not constrained by this component (JRN-91, JRN-92).
 
-The reader pins a physical end/captured checkpoint when opened. A concurrent
-writer can extend the file, but one iteration does not chase a moving EOF.
-A separate refresh/open observes later commits. Callback byte views expire
-after the callback unless the visitor takes ownership; returned transaction
-objects own their bytes. A visitor exception stops iteration without modifying
-the file or claiming corruption.
+## Commit and durability
 
-`outcome_of(id)` distinguishes committed, aborted, unfinished and unknown. It
-may scan history; JRN-50 is not a promise of constant-time arbitrary historical
-UUID lookup. No cache with unbounded lifetime is added to ordinary open.
+Preflight commit-body size and all fallible encoding/allocation needed for the
+final append before writing any commit bytes. A definite preflight/state
+refusal leaves the open transaction as it was. A successful commit follows
+one sequence under the caller-held lock:
 
-## Prepared commit and durability
+1. Save the physical file length at commit-start, before final buffered records
+   or the commit chunk are appended.
+2. Append the remaining records chunks, then the commit chunk in ordinal order.
+3. Sync the journal data.
+4. Write the alternate end slot naming the durable commit and resume point.
+5. Sync the journal again, update the writer's last-durable state and return
+   the position just past the commit.
 
-The provider/consumer proposal adds `prepare` and `commit_prepared` to the
-illustrative requirements interface. `commit` is their convenience composition.
-
-1. Under the writer lease, `prepare` freezes remaining record chunks, the
-   commit chunk, exact frame numbers and append offsets. It computes the
-   candidate opaque position without requiring the data to be durable.
-2. The prepared token prevents any other transaction operation on that writer
-   from changing file length or frame numbering until it is consumed or
-   cancelled. All codec validation and memory allocation needed to emit the
-   final bytes is complete. Cancellation does not invent a committed outcome.
-3. Shared can place the candidate mark in its fully built unpublished generation
-   descriptor. Its adapter owns serialization of the opaque mark; the engine
-   does not decode journal fields or include this library.
-4. `commit_prepared` appends the frozen bytes in order and calls file sync once
-   for the commit data. Success returns exactly the predicted position. A
-   different endpoint is a contract error and no generation may be published.
-5. Only after a successful durability result may shared publish its generation.
-   The journal itself does not publish or map any derived state.
-
-The token distinguishes candidate position from a proven durable position.
-An unsynced prepared position must never be reused as evidence that the journal
-committed. A no-op database transaction is omitted by the engine before this
-protocol; the journal is still allowed to commit an explicitly empty transaction.
+Success requires both ordered syncs (JRN-31, JRN-32). The journal never publishes
+a model generation. An explicit empty transaction can commit; a no-change
+model transaction may instead be rolled back by its caller. A process can die
+between durable completion and returning, so a protected commit does not prove
+that the caller received success.
 
 ### Failed writes and syncs
 
-An append or positional-write failure may have changed an unknown prefix of
-the requested bytes. Stop the writer immediately, invalidate every outstanding
-handle/token, and perform no further ordinary writes. Reopen under the same
-unit lock is the only path back to a healthy writer. A read/codec fault before
-I/O has different semantics and need not poison an otherwise healthy writer.
+| Failure stage | Required result and subsequent action |
+| --- | --- |
+| Size/state refusal before commit bytes | Definite refusal; transaction retains its prior open state. |
+| Append during `add` | Files I/O error; stop writer; this transaction is known not committed because no commit can be appended. |
+| Append during commit | `CommitOutcomeUnknown`; stop; no further writes or truncation on this writer. |
+| First/data sync | `CommitOutcomeUnknown`; while retaining the caller's lock, attempt truncation to commit-start and sync the cut, then remain stopped regardless of cleanup outcome. |
+| End-slot write or second sync | `CommitOutcomeUnknown`; preserve all frames, perform no cleanup/slot retry and remain stopped. |
 
-At the start of `commit_prepared`, record the physical file length before its
-first appended finalization byte. This is **commit-start**, not the first
-records chunk of that transaction. Earlier interleaved transactions may already
-have durable commits; truncating to this transaction's first chunk could delete
-them and is forbidden.
+Commit-start is not the transaction's first streamed record. Earlier records
+and other transactions' acknowledged commits may precede it and must remain.
+A later successful cleanup sync proves neither the failed commit's durability
+nor the durability of other open transactions' earlier chunks. Preserve the
+original failure and any cleanup outcome; cleanup never changes the reported
+unknown result (JRN-34, JRN-35, JRN-38, JRN-80).
 
-If the commit sync fails, report `CommitOutcomeUnknown`, stop all transaction
-handles, and while still holding the lock attempt to truncate to commit-start
-and sync the cleanup. Files permits this recovery sequence after sync poison.
-Neither cleanup success nor a later successful sync converts the original
-result into commit success. Preserve the primary error and cleanup outcome in
-the exception. Cleanup failure leaves a stopped session for reopen. Earlier
-record chunks remain unfinished; no model change is implied by their survival.
+Every later begin, add or commit on a stopped writer refuses by name. A fresh
+writer open under held lock is required to inspect/recover the file. The
+journal does not revive the failed writer or the caller's stale model objects.
 
-Metadata slots can contain stale/new bytes after cleanup; truncation does not
-restore positional writes. Each reopen validates them against actual length,
-identity and frames before using them. A full scan remains the fallback.
+## Reader, positions and end slots
 
-## Opaque positions and end slots
+The reader captures an end/checkpoint for one iteration; it does not chase a
+concurrent writer's growing EOF. It keeps active assemblies keyed by UUID and
+emits transactions only after their commit count and chunk sequence validate.
+Records retain addition order; transactions are emitted in commit order.
+Abort discards the active assembly. A clean EOF may leave unfinished records,
+which emit no committed transaction (JRN-40, JRN-41).
 
-A persisted `JournalPosition` is owned and encoded here. The proposed contents
-are logical stream identity and format generation, stream-relative byte offset
-after the last durable commit, next frame number, last commit location and
-transaction identity, resume information, and a canonical prefix digest. It
-contains no physical `FileId`, folder identity, model or segment information.
-The caller stores/copies the opaque value; it cannot manufacture one from a raw
-offset or turn deserialization alone into permission to read another file.
+`outcome_of(id)` answers from the span already read: committed, aborted,
+unfinished or unknown. A reader opened from a later position cannot report the
+outcome of a transaction that ended before it. Reading the whole history is
+required to answer an arbitrary historical attempt; a reader may retain those
+observations or revisit its scanned span. A writer never answers outcomes.
+Visitor exceptions stop iteration without changing bytes or claiming damage.
 
-The prefix digest is a journal-owned chain: its initial digest commits to the
-stream identity, format and first-frame number; each next digest commits to a
-domain tag, the previous digest, and the complete canonical frame bytes including
-padding. The mark carries the digest through its commit frame. This is distinct
-from a transaction's records-chunk digest: it also detects a different preceding
-interleaved history. Preparation can calculate the candidate digest from the
-already validated prefix and its frozen frames without circularly hashing a
-field inside itself. A frame/offset/UUID match alone is insufficient.
+### Opaque saved positions
 
-`bind_saved_position` is a proposed explicit operation. It validates the current
-local catalog database/role/owner, stream/format, relative bounds and alignment,
-commit-frame identity, resume boundaries and complete prefix digest. If no
-trusted previously validated prefix proof is available it scans and computes
-the digest; this administrative/recovery check has no constant-time promise.
-The result is a runtime bound position retaining folder/open incarnation,
-physical file identity and writer epoch. Runtime positions, prepared tickets
-and locks are never portable between opens or folders. Truncation, replacement
-or reidentification invalidates their bindings.
+Journal owns `JournalPosition` encoding. The proposed value contains a typed
+file identity, frame number and byte offset just after a commit, plus the
+resume coordinate needed to assemble transactions crossing that boundary.
+The caller stores it without interpreting or manufacturing offsets. The
+last-commit transaction UUID is separately available from the writer and each
+returned transaction (JRN-60, JRN-62).
+
+`beyond(file, position)` reads no frame. It checks the applicable header/file
+identity and compares the file length with the saved endpoint, returning
+exactly at, bytes beyond, or journal shorter. It does not prove that bytes
+beyond the position form a committed transaction (JRN-61). Decoding a saved
+value or matching length is not a full integrity audit.
+
+`open_from(position)` establishes a reader for commits after the saved
+boundary. It begins parsing at the recorded resume coordinate so transactions
+that began earlier can be assembled, while suppressing transactions that ended
+at or before the saved boundary. This accounts for interleaving under JRN-24
+and JRN-52; it is separate from `beyond`'s no-frame comparison.
 
 ### Positions across independent copies
 
-Catalog's independent-copy plan supplies the physical UUID transformation to
-the journal kind-owner callback. With the source quiescent or held through a
-validated immutable copy view, the callback preserves the logical stream,
-frame sequence, frame bytes and relative coordinates. It rewrites physical
-identity in mutable end-slot metadata and any previous-file locator using the
-catalog's mapping, then validates the new header/slots and copied stream before
-the destination is exposed. First-build previous-file is absent; chain support
-must never retain an untransformed mutable physical locator by accident.
+Copying a database folder preserves all persisted database, unit and file
+UUIDs, journal bytes and saved coordinates. No identity rewrite or adoption
+pass is required. A saved position is applied only to the journal selected in
+the opened folder and validated under that journal's rules. Runtime file
+handles, writer state and held-lock proofs never cross to another open.
 
-Closed segment bytes containing saved marks are unchanged. Shared binds each
-saved mark against the destination's locally selected journal; it never treats
-the old mark as a physical filename. A common-prefix mark can bind in either
-independent copy after validation. A mark into a divergent suffix is refused
-even if stream identity, offset and frame number match, because the prefix
-digest or commit identity differs. A runtime token from the source always
-fails in the destination. Thus copying requires neither rewriting sealed
-descriptors nor a permanent alias map of historical physical file UUIDs.
+Persisted UUID equality cannot distinguish the original folder from an
+identically copied one. The caller selects the database instance; shared
+compares its published prior mark and own transaction identity with the local
+journal. This contract adds no prefix hash or global search to detect arbitrary
+divergence between copied folders. A foreign file identity, invalid coordinate
+or shorter local journal is refused through the applicable position/header
+contract, while actual frame content is validated when read.
 
-Two fixed-size end slots, separated into independent pages, are the selected
-local direction for JRN-51. Each has a monotonically increasing sequence,
-current physical file identity and logical stream identity, checked positions
-for committed end and resume start, last commit location/identity and prefix
-digest, and its own checksum. Update the older slot, never
-both in one operation. Exhaustion is a named format limit, not sequence wrap.
-The resume start is the first frame of the earliest transaction still open
-at the checkpoint, not simply the end of the last commit. If none is open it
-is the committed end. Aborted and completed transactions leave the active set.
+### Alternating end records
 
-Slot validity requires its own checksum, supported format, correct identity,
-in-range aligned offsets, a matching commit-frame marker/identity, and a
-plausible frame number. Two disagreeing slots are not combined field by field.
-Choose the newer fully usable one; if neither is usable, scan from the first
-frame. Finding a checksum-valid slot does not replace validating the records
-delivered from the journal.
+Two reserved fixed-size slots follow the immutable headers. Each stores its
+sequence, file identity, last committed endpoint/frame, last transaction UUID
+or no-commit state, resume coordinate and CRC-32C. Exact slot size and field
+widths are local format choices. Updates alternate slots using FILES-17;
+sequence exhaustion is a named limit and never wraps.
+
+The resume coordinate identifies the first frame of the earliest transaction
+still open, or the committed end if none is open. The active table supplies it
+at commit. Header/slot work is bounded in metadata size. Every slot is checked
+for checksum, identity, sequence and internal field consistency separately from
+its referenced frames. Never combine fields from different slots.
+
+A valid slot naming bytes beyond EOF or damaged frames is evidence of damage,
+not an invalid hint to ignore in favour of an older slot. An invalid/missing
+slot may conceal a newer acknowledged commit. An older valid slot alone cannot
+justify removing a suffix. JRN-53 through JRN-55 require conservative refusal
+when the surviving evidence cannot establish a safe cut.
 
 ### Recovery proof and open-cost gate
 
-The following distinction is necessary before finalizing the slot protocol:
+Two ordered syncs protect acknowledged commits; they do not by themselves
+complete the recovery proof. Fault tests must establish safe slot selection
+under partial writes, nonprefix crash survival and later corruption. A slot
+may protect a commit whose call did not return. A damaged protected frame is
+not an unfinished suffix merely because the second slot is older.
 
-- Writing a new commit and a slot naming it before their single sync allows
-  the slot and commit frame to reach storage ahead of an earlier records frame
-  during a crash. Their local checksums alone cannot prove the transaction's
-  digest or completeness. A newer-looking slot is not a durable-prefix proof.
-- A safe checkpoint can name only a prefix whose data sync has already
-  succeeded. One one-sync design is to write that previous durable checkpoint
-  before syncing the next commit. The slot then lags the most recent commit;
-  recovery verifies the suffix, including the newest transaction, fully.
-- Alternatively, data sync followed by slot write and slot sync gives an
-  ordered durable witness for the new prefix, at the cost of a second barrier.
-  That conflicts with the strict one-sync wording of JRN-31.
+A full scan can establish readable transactions but cannot reconstruct every
+lost acknowledgement boundary. If safety is uncertain, opening to write raises
+`untrusted_commit_boundary` without changing bytes. Restoring an end record
+requires validating and syncing its covered data before writing and syncing
+the restored record (JRN-55).
 
-The first is not accepted as a correctness shortcut. The second is the
-recommended single-sync design route, with the weaker precise fast-open
-contract stated below; the third is a concrete alternative if requirements
-demand a durable current checkpoint. Requirements are unchanged by this choice.
+JRN-50 and JRN-62 still require opening and initial durable-end reporting
+independent of total journal length. Direct header/slot reads satisfy only the
+metadata part. A recovery algorithm that scans the unvalidated suffix or an
+old active transaction has work proportional to that span; the span is not
+bounded merely by using two slots. The implementation must demonstrate how
+its opening path, deferred reading and conservative refusal meet the required
+bound without silently capping transaction size or adding a persistent index.
+No complete bounded-work recovery algorithm is claimed here. The whole-database
+directory inventory has its separate cost and does not waive this journal rule.
 
-Fast metadata opening is bounded in header/slot bytes. Safe writer reopening
-and validated replay cost is **O(checkpoint suffix plus active-transaction
-span)**; fallback is O(file length). JRN-22 permits an open transaction's
-first chunk to remain arbitrarily far behind recent commits, and JRN-52
-requires resuming there. Thus literal bounded reopening independent of all
-history cannot be met by two end slots alone. Persistent active-state indexes
-could reduce this scan but require their own durable protocol and bounded
-state assumptions; they are not silently added as a dependency or prerequisite.
+## Tail classification and recovery
 
-The shared profile of one open transaction per unit simplifies the active set
-but does not bound transaction size. Tests must count actual bytes and report
-this distinction. A healthy already-open shared writer can compare the known
-physical EOF/validated position with its generation mark without rereading
-records; cold recovery has a different obligation.
+Ordinary replay stops at the first unexplained frame/chunk and never skips a
+gap to emit later commits. Keep the last accountable frame boundary separately
+from the last verified committed transaction. Within a protected durable prefix,
+missing or bad bytes are damage.
 
-## Scanner and tail classification
+Outside that prefix, a diagnostic pass applies JRN-46 in this order:
 
-The scanner proceeds in frame order and never resynchronizes past an unexplained
-frame to continue ordinary replay. It keeps active assemblies indexed by UUID,
-validates fragments/counts/digests, and emits only complete commits. Active
-assembly memory is proportional to outstanding data for the vector-returning
-API; large-record streaming may reduce it but cannot erase the semantic state.
+- A sound frame with the wrong next frame number is damage, including at EOF.
+- Nonsound bytes with no later sound frame are a torn end, subject to the
+  protected-boundary proof.
+- Nonsound bytes with later sound frames are torn only when no later commit
+  is borne out by its transaction chunks. A justified commit beyond the gap
+  makes the gap damage. The diagnostic pass emits no skipped transaction.
 
-A validated durability checkpoint protects its preceding committed prefix:
-invalid bytes there are damage, not truncatable tail. After it, an interrupted
-header/frame/transaction can be a torn tail even when later retained bytes
-look like good frames. The diagnostic pass may examine those bytes to classify
-the failure; it must not emit later commits across the gap. Retain the last
-fully accountable frame and the last fully verified committed transaction
-separately. A clean EOF can contain unfinished transactions; they have no effect.
-
-The writer truncates a proven torn suffix to the scanner's safe frame boundary
-and syncs before accepting new appends. A read-only reader returns a recovery
-description and never truncates. Reusing frame numbers occurs only beyond that
-removed suffix. Damage is a named refusal carrying byte/frame position and
-reason; no best-effort recovery skips it.
-
-There is a fundamental ambiguity in the strongest wording: with arbitrary
-bit corruption as well as out-of-order persistence, a damaged final acknowledged
-transaction can have the same bytes as a torn unacknowledged transaction unless
-there is a separately durable witness. The design must not silently discard a
-possibly committed transaction to promise JRN-44 for every bit pattern. Ambiguous
-cases are conservatively reported as damage/recovery ambiguity until the
-checkpoint protocol and supported failure model resolve them. This is an open
-acceptance gate for JRN-43/44/50/51, not a claimed universal classifier.
+A sound frame with an invalid chunk is damage under JRN-24, not a candidate
+torn frame. Report named frame/chunk/header reason and byte/frame position.
+The reader never mutates. Only a writer with held authority can cut a proven
+torn suffix to the last good frame, sync that cut, then append. Damage or an
+untrusted boundary leaves bytes unchanged. These rules take priority over
+automatic recovery (JRN-6, JRN-7, JRN-42 through JRN-47).
 
 ## Requirement coverage and acceptance
 
 | Requirements | Design and acceptance evidence to produce |
 | --- | --- |
-| JRN-1, JRN-2 | Include/dependency audit and opaque-byte round trips; no model or segment types in headers or wire schema. |
-| JRN-3, JRN-4 | Same typed tests on MemoryFile/DiskFile; independent golden-byte decoder and host-endian fixtures. Mutable slots require the explicit files capability addition. |
-| JRN-5 | Catalog owner/role validation; reject wrong unit, database or physical file when opening. |
-| JRN-10, JRN-11 | Common header handed off to catalog; journal header round trip, initial chain fields and invalid previous-file cases. |
-| JRN-12, JRN-13, JRN-14 | Frame golden vectors and mutation corpus for every header field, payload boundary, 64 MiB limit, alignment, padding and wrap/overflow. |
-| JRN-20, JRN-21 | Chunk-kind, ordinal, fragment and digest tests; missing/duplicate/reordered chunks never emit a commit. |
-| JRN-22, JRN-23 | Many interleaved active transactions, late first transaction, no historical UUID-map growth; active duplicates refused and caller uniqueness documented. |
-| JRN-30, JRN-31, JRN-32 | Buffer flush count, prepare endpoint agreement, exactly one data sync per successful commit, durable-image replay. Slot protocol gate remains explicit. |
-| JRN-33 | Rollback before first flush writes nothing; rollback after flush writes abort; crash losing abort still emits no transaction. |
-| JRN-34 | Fail each append/write_at byte; writer stops and no subsequent ordinary write occurs. |
-| JRN-35 | Fail commit sync and each cleanup step; preserve unknown result, truncate at commit-start, retain earlier interleaved commits, never infer success from later sync. |
-| JRN-36 | Same-process and cross-process second writer refused through files lock; borrowed lease prevents accidental recursive acquisition. |
-| JRN-40, JRN-41, JRN-42 | Exact commit order/record order; unfinished records invisible; visitor never crosses the first unexplained frame. |
-| JRN-43, JRN-44 | Crash-image enumeration including nonprefix retained ranges and valid-looking later frames; protected-prefix corruption refused. Ambiguous tail guarantees remain gated, not silently marked passed. |
-| JRN-45 | Outcome for all four states, including abort lost at crash and full-history lookup cost. |
-| JRN-50, JRN-51, JRN-52, JRN-53 | Slot damage/fallback equivalence, earliest-open resume correctness, byte-count instrumentation for metadata open vs validated suffix. Literal bounded-open and current durable-witness conflicts remain explicit. |
-| JRN-60 | Position round trip, foreign stream/format rejection, prepare candidate versus durable mark, resume across interleaved chunks. Copy into a new physical FileId preserves closed descriptors; validated common-prefix marks bind, diverged marks and cross-open runtime tokens fail. |
+| JRN-1, JRN-2 | Opaque payload round trips; dependency audit excludes model/derived-state types. |
+| JRN-3, JRN-4 | Same file-world fixtures on memory/disk; canonical big-endian headers, slots, frames and chunks. |
+| JRN-5, JRN-8 | Catalogue header handoff and kind reader; root/child parent lists, valid root/database UUID equality, ancestry diagnostics, no payload scan or mutation. |
+| JRN-6, JRN-7 | After commits, failures, rollback and reopen, every acknowledged transaction remains readable; no history deletion/compaction API. |
+| JRN-10, JRN-11, JRN-16 | Staged whole-header creation; root/child first journal has no previous file; interrupted creation exposes no partial valid journal. |
+| JRN-12, JRN-13, JRN-14 | Golden frames and mutation corpus: CRC, number, length, reserved bytes, padding, 64 MiB bound and overflow. |
+| JRN-15, JRN-17, JRN-18, JRN-19 | Every header refusal before frames; independently corrupt common/kind checksums; arbitrary record-encoding version round trip; no cryptographic hash field. |
+| JRN-20, JRN-21, JRN-24, JRN-25 | Whole records, ordinals/counts and sound-frame malformed chunks; zero records, empty commit body and empty record. |
+| JRN-22, JRN-23, JRN-26 | Interleaved transactions on one writer, active-ID rejection and completed-ID reuse; latest observed outcome wins without historical deduplication. |
+| JRN-30, JRN-39 | Default/configured flush threshold; fitting record larger than buffer; oversized record/body refuses before its bytes and preserves open transaction. |
+| JRN-31, JRN-32 | Data sync precedes end-slot write and slot sync; success only afterward, including crash before caller observes success. |
+| JRN-33, JRN-37 | Rollback/destruction with empty or streamed buffers; stopped writer emits nothing; disappearing abort leaves unfinished records. |
+| JRN-34, JRN-35, JRN-38, JRN-80, JRN-81 | Every append/slot/sync failure stage; distinguish add failure, definite preflight refusal and unknown commit; only failed data sync permits commit-start cleanup. |
+| JRN-36 | Caller-owned held proof; no lock acquisition/release in writer; same-process/process contention and writer lifetime checks. |
+| JRN-40, JRN-41, JRN-42 | Records in addition order, transactions in commit order, no unfinished output and no skipped corruption. |
+| JRN-43, JRN-44, JRN-46, JRN-47 | Clean/torn/damaged cases; bad bytes with later unfinished versus justified committed frames; wrong-number sound frame at EOF; safe durable truncation only. |
+| JRN-45 | Whole-span and later-start outcomes, absent/unknown evidence and latest reused UUID. |
+| JRN-50, JRN-51, JRN-52, JRN-53, JRN-54, JRN-55 | Count opening metadata and any scan work separately; earliest-active resume, alternating slots, corrupted/missing slot and damaged referenced data; ambiguous cuts refuse unchanged. |
+| JRN-60, JRN-61, JRN-62 | Opaque saved-position round trip; no-frame length comparison; empty and committed durable-end reporting on open; interleaved resume and copy-local use. |
+| JRN-70, JRN-71 | Every structured reason, terminal transaction and stopped-writer misuse; callers inspect enums rather than text. |
+| JRN-90, JRN-91, JRN-92 | Injected fork identity refuses every writer/transaction call before I/O; child destruction changes neither visible nor durable bytes and releases no lock. |
 
-The journal owns these tests. Shared adds end-to-end crash/reopen and
-journal-before-publication tests; core supplies payload golden vectors without
-making the journal understand them. Run selected real-file cases on macOS,
-Linux and Windows in addition to memory fault enumeration. No runtime tests
-have been executed for this documentation-only task.
+Core supplies opaque payload fixtures; shared adds journal-before-publication,
+per-handle outcome and crash/reopen integration. MemoryFile fault tests cover
+partial writes, both syncs, cut/sync cleanup, nonprefix survival and later
+corruption. Selected real-file, lock and process cases run on macOS, Linux and
+Windows. No runtime tests have been executed by this documentation task.
 
 ## Implementation sequence and completion
 
-1. Ratify files positional-write/poison/lock-lease semantics and catalog layout,
-   unit role and lock naming. Agree the prepared-mark and saved-position binding
-   adapters with shared, including the independent-copy callback and prefix
-   digest validation before trusting a mark in a new physical file.
-2. Implement typed format codecs and bounded parsers with golden/mutation tests.
-3. Implement transaction fragment/digest assembly and interleaved read/write
-   state machines on MemoryFile before adding checkpoint acceleration.
-4. Implement prepare/commit, writer poison and truncation cleanup; enumerate
-   failed appends/syncs and callback exceptions.
-5. Exercise both checkpoint ordering options with nonprefix crash images.
-   Resolve the stated JRN-31/44/50/51 guarantees with the requirement owner
-   before advertising fast durable opening as complete.
-6. Add selected-platform file/lock integration and shared recovery fixtures.
-   Measure open bytes against growing *history* separately from growing
-   *unvalidated suffix* and active span.
+1. Implement typed common/kind-header handoff, frame/chunk/slot codecs and
+   parser bounds; pass golden and mutation fixtures.
+2. Implement active transaction buffering, whole-record emission, UUID reuse,
+   reader assembly and structured outcomes on MemoryFile.
+3. Implement caller-owned lock proof, fork checks, rollback/destruction and
+   ordinary two-sync commit; exhaust failure points and verify stopped state.
+4. Implement saved positions, end slots and conservative recovery. Prove
+   acknowledged-prefix safety and the opening-work bound before claiming them.
+5. Integrate the prior durable mark plus own transaction UUID handshake with
+   engine/shared; exercise copied folders and read-only diagnostic paths.
+6. Run real-platform conformance and syntax-aware checks, including inactive
+   platform sources in the owning dependencies' checks.
 
-Completion means all ungated requirement tests pass, shared's prepared endpoint
-matches journal durability outcomes, failure images never lose an acknowledged
-commit silently, and the recovery/fast-open gate has an explicit agreed
-contract plus passing tests. A document or a fast happy-path benchmark does
-not close that gate.
-
-## Design rationale and follow-up scope
-
-Identity generation is separate from historical deduplication: ordinary open
-must not require retaining every transaction UUID. Validated positions and
-checkpoints identify a covered prefix, but two checksummed slots alone do not
-prove that all referenced transaction chunks became durable. Their ordering
-and the supported failure model need the explicit proof described above.
-
-Power loss may retain later unsynced writes while losing earlier ones. A
-valid-looking frame after a bad frame therefore cannot, by itself, distinguish
-interior damage from an interrupted multi-frame commit. Tests must exercise
-arbitrary retained ranges as well as truncated prefixes. Likewise, a later
-successful sync cannot certify a failed sync; cleanup requires truncation while
-the same writer lock remains held.
-
-A derived generation retains its opaque covered journal position so refresh
-can validate and replay the required suffix. Journal files remain readable
-without segment metadata. Deterministic creation order belongs in logical
-records owned by core/engine; framing must preserve that order without knowing
-its model meaning. The [shared design rationale](../../dev-docs/DESIGN_RATIONALE.md)
-connects these boundaries to deterministic database recovery.
-
-Optional history indexing, a persistent active-transaction checkpoint index,
-journal rotation and more advanced record streaming are separate proposals.
-Only the explicit recovery proof and required provider capability handshakes
-block the corresponding acceptance guarantees. None authorizes modifying
-external dependencies or implementing unrelated infrastructure.
+Completion requires every nondeferred requirement's conformance cases, the
+shared durable-before-visible handshake, and a demonstrated slot/open-cost
+protocol. A happy-path benchmark or identifier coverage cannot close a safety
+or complexity proof. Grouped durability barriers, journal splitting, history
+indexes and more elaborate record streaming remain deferred proposals; none
+is required to make the first-build interface coherent.
