@@ -1,11 +1,60 @@
 # Journal validation
 
+## Current Shared-handoff provider evidence
+
+Audit updated 18 November 2026. The archived standalone Journal suite passed
+**68 tests in Debug and 68 in Release on all eleven normal profiles**:
+Windows 10 and 11 on NTFS/ReFS, WSL GCC 14.3.0 and Clang 18.1.8 on ext4,
+native ARM64 macOS, x86-64 macOS through Rosetta, and native ARM64 Raspberry Pi
+GCC 14.2.0 with ext4, XFS and Btrfs fixtures. The audit accepted **22 fresh
+JUnit files and 1,496 tests**, with zero failures, errors or skips. Rosetta
+executes on Apple Silicon, not separate native Intel hardware; the current Mac
+profiles do not assert a filesystem type.
+
+Pi primary builds ran once per configuration on XFS. The same verified primary
+artifacts then executed the **complete unfiltered Debug and Release CTest suite
+on actual ext4 and Btrfs fixtures**; these are runtime filesystem qualifications,
+not separate primary compilations. Source rules and both consumer tests run in
+every phase, including their normal nested configure/build/test checks. The
+proofs bind source, compiler, flags, primary binaries, installed-file origins
+and before/after hashes, with separate fresh XML for every execution.
+
+Pi work ran serially with one compiler/test job, Debug `-g1` symbols and
+assertions retained, no `-pipe`, and compiler intermediates/build caches on
+XFS. Runtime `TMPDIR` and the expected-filesystem variable select the real
+ext4/XFS/Btrfs mount; no other effective compiler/runtime environment changes
+are admitted. Process-only descriptor limits are recorded (actual soft 4096,
+hard 524288); no global limit was changed. The pinned private toolchain SHA is
+`2cdcbd014362a63ddc4a1cf04d7d0a88f8c63e1cb69857cf2e52423bf7889958`.
+
+These results qualify the immutable 18-repository, 697-file source capsule
+`bfdf2b78bf05ebbffd1ba30e2c9b8b59fcc452be6136c0425558627db8f5366a`, capture
+`20261117-192820-i3ens2ni`. Non-Pi evidence is under
+`~/.gci/runs/providers-non-pi-akd661_k/gyldan-journal/`; Pi evidence is under
+`~/.gci/runs/providers-pi-reuse-20261117-233713-_m_b9jvb/gyldan-journal/`.
+The independent aggregate audit is
+`gyldan-shared/build/private.gci/audits/providers-BFDF-final-01/qualification.json`:
+**88 XML files, 5,918 tests, zero failures, errors or skips** across the four
+providers. All 615 entries in the 17 non-Shared members are byte/mode-identical
+to Shared D and the one-test-only derived Shared E capsule. The exact hashes,
+projection and matrix are in
+[Shared validation](../../gyldan-shared/dev-docs/Validation.md#standalone-provider-gci).
+
+Later workspace logging/dependency edits are **not qualified by these archived
+results**. Earlier Pi or sanitizer results below retain their checkpoint scope;
+no current provider sanitizer result is claimed here. Windows durable recursive
+directory creation remains an explicit Files capability limit; tests using
+precreated directories do not remove it. Controlled faults/process exits do
+not establish device power-cut survival. No GitHub Actions were run or checked.
+
+## Earlier checkpoint evidence
+
 17 November 2026. The implementation, selected API and MacBook probe review
 are present. All 48 checks pass in the platform and sanitizer runs below.
 This report distinguishes generic journal conformance from
 shared-engine integration and actual device durability acceptance.
 
-## Delivered surface
+### Delivered surface
 
 The project is header-only C++23 with the exported gyldan::journal target.
 Its only production dependencies are Base, Files and Catalog. It contains no
@@ -22,7 +71,7 @@ old common header, frame layout, hash-bearing commits, historical deduplication,
 full-file open scan, one-sync commit and truncation policy were replaced to
 satisfy the current requirements. No scratch tree was copied or required.
 
-## Conformance evidence
+### Conformance evidence
 
 | Area | Exercised behavior |
 | --- | --- |
@@ -43,7 +92,7 @@ survival. The append-only durable_bytes inspector is deliberately not used on
 journals with positional end-slot updates. Corruption/truncation fixtures are
 separate from crash choices constrained by successful durability barriers.
 
-## Opening-work proof boundary
+### Opening-work proof boundary
 
 Counting-file tests compare a short history with fifty times as many commits
 and with a further 500-frame unprotected suffix. Writer open requests the same
@@ -63,7 +112,7 @@ Bounded opening is not a full historical integrity audit. Frame validation
 occurs when that span is read. CRC-32C is a corruption checksum, not a promise
 against malicious replacement of data and checksums together.
 
-## Limits and downstream integration
+### Limits and downstream integration
 
 The caller must keep the correct exclusive unit lock, process source and
 reopener dependencies alive until all writer/transaction handles are gone.
@@ -82,7 +131,7 @@ creation and other native durability acceptance limits remain in that owner's
 report. Test directories are prepared by the harness. Rotation, group commit,
 fragmentation and history indexes remain deferred as specified.
 
-## Final GCI results
+### Final GCI results
 
 | Environment | Compiler | Debug | Release |
 | --- | --- | --- | --- |
@@ -113,7 +162,7 @@ digests; the 14 journal inputs also match the current working tree. Snapshot
 differences are documentation. No GitHub Actions run was triggered or checked,
 and no test was disabled or skipped.
 
-## Shared historical-prefix extension, 17 November 2026
+### Shared historical-prefix extension, 17 November 2026
 
 The explicit historical-prefix scan and optional discarded outcome index pass
 the complete **50/50** checks on MSVC 19.44 Debug in
@@ -124,7 +173,7 @@ semantics. Prefix scans use the same captured start, EOF and frame validation;
 they are evidence only for the committed prefix where the visitor stops. This
 local extension result does not extend the separately recorded GCI matrix.
 
-## Explicit checkpoint repair and staging resume
+### Explicit checkpoint repair and staging resume
 
 The subsequent owner-issued recovery interfaces pass the complete **60/60**
 Journal checks on MSVC 19.44 Debug in `build/shared-adapter-agent`. Memory and
@@ -141,7 +190,7 @@ These local tests include source rules, isolated headers and source/install
 consumers. They do not extend the earlier GCI platform matrix or replace its
 separate durability qualifications.
 
-## Certified-suffix repair and recovered native assemblies
+### Certified-suffix repair and recovered native assemblies
 
 The complete **68/68** checks pass on Windows 11 x64 NTFS, MSVC 19.44 Debug
 and Release with warnings treated as errors in `build/shared-adapter-agent`.
