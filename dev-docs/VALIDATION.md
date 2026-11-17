@@ -1,8 +1,8 @@
 # Journal validation
 
 17 November 2026. The implementation, selected API and MacBook probe review
-are present. The final 48-check platform/sanitizer results are recorded below
-when complete. This report distinguishes generic journal conformance from
+are present. All 48 checks pass in the platform and sanitizer runs below.
+This report distinguishes generic journal conformance from
 shared-engine integration and actual device durability acceptance.
 
 ## Delivered surface
@@ -84,5 +84,31 @@ fragmentation and history indexes remain deferred as specified.
 
 ## Final GCI results
 
-Pending completion of the final matrix and sanitizer runs. No GitHub Actions
-run is triggered or checked by this work, and no test is disabled or skipped.
+| Environment | Compiler | Debug | Release |
+| --- | --- | --- | --- |
+| Raspberry Pi, default filesystem | GCC 14.2 | 48/48 | 48/48 |
+| Raspberry Pi, XFS | GCC 14.2 | 48/48 | 48/48 |
+| Raspberry Pi, Btrfs | GCC 14.2 | 48/48 | 48/48 |
+| Windows 11 x64, NTFS | MSVC 19.44 | 48/48 | 48/48 |
+| Windows 11 x64, ReFS | MSVC 19.44 | 48/48 | 48/48 |
+| Windows 10 x64, NTFS | MSVC 19.33 | 48/48 | 48/48 |
+| Windows 10 x64, ReFS | MSVC 19.33 | 48/48 | 48/48 |
+| macOS ARM64 | Apple Clang 21 | 48/48 | 48/48 |
+| macOS x86_64, Rosetta | Apple Clang 21 | 48/48 | 48/48 |
+| WSL x86_64 | GCC 14.3 | 48/48 | 48/48 |
+| WSL x86_64 | Clang 18.1 | 48/48 | 48/48 |
+
+WSL Clang 18.1 additionally passes 48/48 with AddressSanitizer and
+UndefinedBehaviorSanitizer, without sanitizer diagnostics.
+
+Private GCI evidence under ~/.gci/runs/:
+
+- Matrix: 20261117-120804-j12imh38, snapshot
+  25ed69303759d9dcb53b1ed8928d578bbdbb846340d2be18596c05e3badb44d5.
+- Sanitizers: 20261117-121352-kl8j76t9, snapshot
+  5c08f6d691177c236a05023fa13cc2f5639994137051617499c9f20e50351a27.
+
+All 111 source/test/build inputs in the two snapshots have identical SHA-256
+digests; the 14 journal inputs also match the current working tree. Snapshot
+differences are documentation. No GitHub Actions run was triggered or checked,
+and no test was disabled or skipped.
