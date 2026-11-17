@@ -60,6 +60,30 @@ records that preceded the saved commit. Chunks of transactions completed before
 the boundary are suppressed. `beyond(file, position)` reads headers and length,
 never a frame or slot; it is not a validity audit of any suffix.
 
+`for_each_committed(visitor, OutcomeRetention::discard)` performs the same full
+window/protected-tail validation without retaining a historical outcome index.
+The default retains outcomes for `outcome_of`. Record/active-transaction assembly
+still has its ordinary memory costs; this option does not impose a transaction
+size limit or promise constant memory for arbitrary interleaved input.
+
+`for_each_committed_prefix(visitor)` is explicitly historical dependency evidence.
+It validates frame/chunk checksums, sequencing and commit assembly from the same
+captured beginning/resume point and EOF, but does not require the unrelated later
+protected checkpoint end. The visitor stops at the required committed boundary;
+damage in the required prefix still refuses. It discards outcome history. It
+neither certifies the current/latest tail nor relaxes ordinary full scan, writer
+preparation, recovery or outcome queries. Shared uses it only for a required
+ancestor prefix, while explicitly requested units receive full-tail validation.
+
+`Reader::beginning_position()` returns the owner's opaque before-first position.
+`Reader::verify_position(position, optional_transaction_id)` verifies a claimed
+saved boundary against that reader's captured file end, its exact commit identity
+and commit/resume anchor frames. An absent transaction is accepted only for the
+exact initial position. This bounded, read-only proof neither scans the preceding
+history nor repairs checkpoint slots, and does not replace validation of the
+replay window. Shared uses it to prove the predecessor recorded with a working
+copy without interpreting JournalPosition's private coordinates.
+
 ## Transactions and results
 
 TransactionId wraps Base Uuid without treating nil as absence. Active IDs are
@@ -68,6 +92,14 @@ set or writer outcome query exists. Reader outcome_of answers committed,
 aborted, unfinished or unknown from its observed span, with latest reuse winning.
 Records and commit bodies are opaque owning bytes. An empty record remains an
 entry; no-record transactions and empty commit bodies are valid.
+
+`JournalTransaction::add_batch(span<const base::ByteView>)` admits one logical
+call's records together. It checks every size and prepares owned records, frame
+encodings, counter transitions and buffer state before the first append. A size,
+counter or allocation refusal leaves the healthy attempt's earlier accepted
+records unchanged. A provider failure during streaming stops the writer; the
+partial batch cannot later acquire a commit. The existing `add` operation remains
+available for one record. Neither operation makes records durable before commit.
 
 FrameNumber, ChainPlace, FrameFormat, RecordEncoding, ChunkIndex, ChunkCount and
 SlotSequence are distinct Base typed numbers. Explicit of() factories construct

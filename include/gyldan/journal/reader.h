@@ -3,7 +3,47 @@
 
 namespace gyldan::journal {
 enum class Protection { trusted, untrusted };
+enum class OutcomeRetention { retain, discard };
+template<class Traits> class JournalWriter;
+template<files::File File> class JournalReader;
+// An owned, full clean recovery capture. Only Reader can produce this proof;
+// Writer consumes it while retaining the original physical file pin.
+template<files::File File> class JournalRecoveryInput {
+    template<files::File> friend class JournalReader;
+    template<class> friend class JournalWriter;
+    File pin_;
+    files::PhysicalFile physical_;
+    base::ByteOffset limit_;
+    base::Checksum32 checksum_;
+    detail::Headers headers_;
+    detail::Checkpoint older_;
+    detail::Checkpoint latest_;
+    JournalRecoveryInput(File pin, files::PhysicalFile physical, base::ByteOffset limit,
+                         base::Checksum32 checksum, detail::Headers headers,
+                         detail::Checkpoint older, detail::Checkpoint latest)
+        : pin_(std::move(pin)), physical_(physical), limit_(limit), checksum_(checksum),
+          headers_(std::move(headers)), older_(std::move(older)), latest_(std::move(latest)) {}
+public:
+    JournalRecoveryInput(const JournalRecoveryInput&) = delete;
+    JournalRecoveryInput& operator=(const JournalRecoveryInput&) = delete;
+    JournalRecoveryInput(JournalRecoveryInput&&) = default;
+    JournalRecoveryInput& operator=(JournalRecoveryInput&&) = default;
+    const JournalHeader& header() const noexcept { return headers_.journal; }
+};
 namespace detail {
+template<files::File File> base::Checksum32 recovery_checksum(const File& file, base::ByteOffset limit) {
+    constexpr std::uint64_t capture_chunk = 64U << 10;
+    base::Crc32c checksum;
+    auto at = base::ByteOffset::zero();
+    while (at < limit) {
+        const auto count = base::ByteCount::bytes(std::min(capture_chunk, raw(limit) - raw(at)));
+        const auto bytes = file.read(at, count);
+        if (bytes.size() != raw(count)) { throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed); }
+        checksum.add(bytes);
+        at = at + count;
+    }
+    return checksum.value();
+}
 struct Assembly {
     std::uint32_t next = 0;
     std::uint32_t count = 0;
@@ -238,14 +278,99 @@ template <files::File File> class JournalReader {
     const JournalHeader &header() const noexcept {
         return headers_.journal;
     }
+    // The owner supplies the opaque before-first coordinate. Consumers never
+    // derive it from common/kind-header lengths or private frame offsets.
+    JournalPosition beginning_position() const {
+        return detail::initial_position(headers_);
+    }
+    // Prove the transaction ending at a saved boundary, including its resume
+    // anchor. This does not scan history and does not mutate/repair the file.
+    // The captured reader end bounds the proof even if the file later grows.
+    void verify_position(const JournalPosition &position,
+                         std::optional<TransactionId> transaction) const {
+        detail::validate_position(headers_, position);
+        if (detail::PositionAccess::end(position) > limit_) {
+            throw InvalidPosition(PositionFault::outside_file);
+        }
+        const detail::Checkpoint claimed{
+            SlotSequence::of(transaction ? 1 : 0), position, transaction};
+        detail::validate_checkpoint_references(file_, headers_, claimed);
+    }
     Protection protection() const noexcept {
         return checkpoints_.trusted ? Protection::trusted : Protection::untrusted;
     }
-    template <class Visit> JournalEnded for_each_committed(Visit &&visit) {
+    // Explicit checkpoint repair admission, separate from ordinary reading or
+    // opening to write. The caller validates the COMPLETE logical input in its
+    // visitor before any repair effects. Never use a historical-prefix capture.
+    template<class Visit> JournalRecoveryInput<File> recovery_input(Visit&& visit) && {
+        if (kept_) { throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary); }
+        const auto physical = file_.physical();
+        const auto current_headers = detail::read_headers(file_);
+        if (current_headers.common != headers_.common || current_headers.journal != headers_.journal
+            || current_headers.data != headers_.data) {
+            throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+        }
+        if (detail::raw(file_.length()) != detail::raw(limit_)) {
+            throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+        }
+        const auto checksum = detail::recovery_checksum(file_, limit_);
+        const auto slots = file_.read(headers_.layout.body, base::ByteCount::bytes(detail::slots_size));
+        if (slots.size() != detail::slots_size) {
+            throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
+        }
+        // A decodable slot claiming damaged protected data cannot be ignored
+        // merely because the other slot is torn or a full scan finds less.
+        for (std::size_t index = 0; index < 2; ++index) {
+            const auto slot = detail::decode_slot(base::ByteView(slots).subspan(index * detail::slot_size, detail::slot_size));
+            if (slot) {
+                detail::validate_position(headers_, slot->position);
+                detail::validate_checkpoint_references(file_, headers_, *slot);
+            }
+        }
+        detail::Checkpoint older{SlotSequence::of(0), detail::initial_position(headers_), {}};
+        auto latest = older;
+        detail::DiscardOutcomes discarded;
+        const auto result = detail::scan(file_, headers_, checkpoints_, limit_, {}, discarded,
+            [&](const CommittedTransaction& transaction) {
+                std::invoke(visit, transaction);
+                older = latest;
+                latest = {SlotSequence::of(1), transaction.end, transaction.id};
+            });
+        if (result.ended.end != JournalEnd::clean) {
+            throw JournalDamaged(result.ended.found, result.ended.good_end);
+        }
+        if (older.transaction) {
+            older.sequence = SlotSequence::of(1);
+            latest.sequence = SlotSequence::of(2);
+        }
+        if (detail::raw(file_.length()) != detail::raw(limit_)
+            || detail::recovery_checksum(file_, limit_) != checksum) {
+            throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+        }
+        return {std::move(file_), physical, limit_, checksum, std::move(headers_), std::move(older), std::move(latest)};
+    }
+    template <class Visit> JournalEnded for_each_committed(Visit &&visit,
+        OutcomeRetention retention = OutcomeRetention::retain) {
         outcomes_.clear();
+        if (retention == OutcomeRetention::discard) {
+            detail::DiscardOutcomes discarded;
+            return detail::scan(file_, headers_, checkpoints_, limit_, kept_, discarded,
+                                std::forward<Visit>(visit)).ended;
+        }
         return detail::scan(file_, headers_, checkpoints_, limit_, kept_, outcomes_,
                             std::forward<Visit>(visit))
             .ended;
+    }
+    // Historical dependency evidence only: validate this captured prefix's
+    // frames/chunks, without requiring an unrelated later checkpoint's tail.
+    // The visitor stops at its required committed boundary. Full scans retain
+    // their protected-tail admission and damage semantics above.
+    template<class Visit> JournalEnded for_each_committed_prefix(Visit&& visit) {
+        outcomes_.clear();
+        detail::DiscardOutcomes discarded;
+        const detail::Checkpoints historical{{}, false};
+        return detail::scan(file_, headers_, historical, limit_, kept_, discarded,
+                            std::forward<Visit>(visit)).ended;
     }
     Outcome outcome_of(TransactionId id) const {
         const auto found = outcomes_.find(id);

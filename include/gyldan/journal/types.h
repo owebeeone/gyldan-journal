@@ -28,7 +28,7 @@ enum class HeaderFault {
     common_header
 };
 enum class PositionFault { invalid_encoding, wrong_file, outside_file, invalid_coordinate };
-enum class RecoveryFault { untrusted_commit_boundary };
+enum class RecoveryFault { untrusted_commit_boundary, recovery_input_changed };
 template <class Fault> class Refusal : public std::runtime_error {
     Fault fault_;
 

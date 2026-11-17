@@ -112,3 +112,14 @@ All 111 source/test/build inputs in the two snapshots have identical SHA-256
 digests; the 14 journal inputs also match the current working tree. Snapshot
 differences are documentation. No GitHub Actions run was triggered or checked,
 and no test was disabled or skipped.
+
+## Shared historical-prefix extension, 17 November 2026
+
+The explicit historical-prefix scan and optional discarded outcome index pass
+the complete **50/50** checks on MSVC 19.44 Debug in
+`build/shared-adapter-agent`. New Memory/native regression cases retain a valid
+earlier committed prefix despite a later protected checkpoint beyond a truncated
+tail, reject damage within the required prefix, and preserve full-scan damage
+semantics. Prefix scans use the same captured start, EOF and frame validation;
+they are evidence only for the committed prefix where the visitor stops. This
+local extension result does not extend the separately recorded GCI matrix.
