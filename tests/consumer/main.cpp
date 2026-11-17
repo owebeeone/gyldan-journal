@@ -1,5 +1,6 @@
 #include <gyldan/journal/journal.h>
 int other();
+
 int main() {
     namespace f = gyldan::files;
     namespace c = gyldan::catalog;

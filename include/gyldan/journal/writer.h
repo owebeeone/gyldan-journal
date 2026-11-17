@@ -7,16 +7,19 @@ namespace gyldan::journal {
 template <class Folder> struct FileReopener {
     Folder *folder;
     files::FileName name;
+
     typename Folder::file operator()() const {
         return folder->open(name, {files::FileAccess::read_write});
     }
 };
+
 template <class File, class Lock, class Process, class Reopen> struct JournalTraits {
     using file = File;
     using lock = Lock;
     using process = Process;
     using reopener = Reopen;
 };
+
 namespace detail {
 struct Pending {
     std::uint32_t index = 0;
@@ -26,6 +29,7 @@ struct Pending {
     std::optional<base::ByteOffset> first;
     FrameNumber first_frame = FrameNumber::of(0);
 };
+
 template <class Traits> struct WriterState {
     using File = typename Traits::file;
     File file;
@@ -51,8 +55,10 @@ template <class Traits> struct WriterState {
           owner(identity.current()), physical(file.physical()), headers(std::move(h)),
           checkpoints(std::move(slots)), checkpoint(*checkpoints.latest), options(opts),
           next_frame(PositionAccess::next(checkpoint.position)),
-          prepared(raw(file.length()) == raw(PositionAccess::end(checkpoint.position))
-              && PositionAccess::resume(checkpoint.position) == PositionAccess::end(checkpoint.position)) {}
+          prepared(raw(file.length()) == raw(PositionAccess::end(checkpoint.position)) &&
+                   PositionAccess::resume(checkpoint.position) ==
+                       PositionAccess::end(checkpoint.position)) {}
+
     void check() const {
         if (process->current() != owner) {
             throw JournalStateError(Misuse::opened_before_fork);
@@ -61,12 +67,14 @@ template <class Traits> struct WriterState {
             throw JournalStateError(Misuse::lock_not_exclusive);
         }
     }
+
     void healthy() const {
         check();
         if (health == WriterHealth::stopped) {
             throw JournalStateError(Misuse::writer_stopped);
         }
     }
+
     Pending &active(TransactionId id) {
         healthy();
         const auto found = pending.find(id);
@@ -75,15 +83,18 @@ template <class Traits> struct WriterState {
         }
         return found->second;
     }
+
     SlotSequence next_sequence() const {
         if (raw(checkpoint.sequence) == std::numeric_limits<std::uint64_t>::max()) {
             throw JournalLimit(LimitFault::slot_sequences);
         }
         return SlotSequence::of(raw(checkpoint.sequence) + 1);
     }
+
     base::ByteOffset slot_offset(SlotSequence sequence) const {
         return headers.layout.body + base::ByteCount::bytes((raw(sequence) % 2) * slot_size);
     }
+
     void prepare() {
         healthy();
         if (prepared) {
@@ -103,11 +114,13 @@ template <class Traits> struct WriterState {
             // before a new caller UUID or append. Otherwise a full scan keeps
             // their earliest-active resume coordinate forever while new
             // checkpoints omit it, producing inconsistent opaque positions.
-            if (!pending.empty()) { throw JournalStateError(Misuse::transaction_already_open); }
+            if (!pending.empty()) {
+                throw JournalStateError(Misuse::transaction_already_open);
+            }
             std::vector<base::Bytes> aborts;
             aborts.reserve(result.unfinished.size());
             auto following = result.next;
-            for (const auto& [id, index] : result.unfinished) {
+            for (const auto &[id, index] : result.unfinished) {
                 const auto next_frame_number = next(following);
                 aborts.push_back(encode_frame(following, encode_abort(id, index)));
                 following = next_frame_number;
@@ -131,7 +144,9 @@ template <class Traits> struct WriterState {
                 checkpoint = *restored;
                 checkpoints = {checkpoint, true};
             }
-            for (const auto& abort : aborts) { file.append(abort); }
+            for (const auto &abort : aborts) {
+                file.append(abort);
+            }
             next_frame = following;
             prepared = true;
         } catch (...) {
@@ -139,6 +154,7 @@ template <class Traits> struct WriterState {
             throw;
         }
     }
+
     void append_stream(base::ByteView payload) {
         const auto following = next(next_frame);
         const auto frame = encode_frame(next_frame, payload);
@@ -150,6 +166,7 @@ template <class Traits> struct WriterState {
         }
         next_frame = following;
     }
+
     void flush(TransactionId id, Pending &state) {
         if (state.buffer.empty()) {
             return;
@@ -168,6 +185,7 @@ template <class Traits> struct WriterState {
         state.buffer.clear();
         state.buffered = 28;
     }
+
     void add(TransactionId id, base::ByteView record) {
         auto &state = active(id);
         if (record.size() > payload_limit - 32) {
@@ -183,6 +201,7 @@ template <class Traits> struct WriterState {
             flush(id, state);
         }
     }
+
     void add_batch(TransactionId id, std::span<const base::ByteView> records) {
         auto &state = active(id);
         if (records.empty()) {
@@ -208,8 +227,8 @@ template <class Traits> struct WriterState {
             const auto index = next_chunk(candidate.index);
             const auto count = next_chunk(candidate.count);
             const auto following = next(frame);
-            auto encoded = encode_frame(frame, encode_records(id, ChunkIndex::of(candidate.index),
-                                                               candidate.buffer));
+            auto encoded = encode_frame(
+                frame, encode_records(id, ChunkIndex::of(candidate.index), candidate.buffer));
             if (!append_at) {
                 try {
                     append_at = base::ByteOffset::at(raw(file.length()));
@@ -254,6 +273,7 @@ template <class Traits> struct WriterState {
         state = std::move(candidate);
         next_frame = frame;
     }
+
     JournalPosition commit(TransactionId id, base::ByteView body) {
         auto &state = active(id);
         if (body.size() > payload_limit - 32) {
@@ -326,6 +346,7 @@ template <class Traits> struct WriterState {
         checkpoints = {checkpoint, true};
         return position;
     }
+
     void rollback(TransactionId id) {
         check();
         const auto found = pending.find(id);
@@ -341,28 +362,35 @@ template <class Traits> struct WriterState {
 } // namespace detail
 
 template <class Traits> class JournalWriter;
+
 // Only a stopped add/add_batch path can issue this proof. It pins that writer
 // and its acknowledged boundary without granting permission to reuse it.
-template<class Traits> class JournalStagingFailure {
+template <class Traits> class JournalStagingFailure {
     friend class JournalWriter<Traits>;
     std::shared_ptr<detail::WriterState<Traits>> failed_;
     TransactionId attempt_;
     detail::Checkpoint before_;
-    JournalStagingFailure(std::shared_ptr<detail::WriterState<Traits>> failed, TransactionId attempt)
+
+    JournalStagingFailure(std::shared_ptr<detail::WriterState<Traits>> failed,
+                          TransactionId attempt)
         : failed_(std::move(failed)), attempt_(attempt), before_(failed_->checkpoint) {}
-public:
-    JournalStagingFailure(const JournalStagingFailure&) = default;
-    JournalStagingFailure& operator=(const JournalStagingFailure&) = default;
-    JournalStagingFailure(JournalStagingFailure&&) = default;
-    JournalStagingFailure& operator=(JournalStagingFailure&&) = default;
+
+  public:
+    JournalStagingFailure(const JournalStagingFailure &) = default;
+    JournalStagingFailure &operator=(const JournalStagingFailure &) = default;
+    JournalStagingFailure(JournalStagingFailure &&) = default;
+    JournalStagingFailure &operator=(JournalStagingFailure &&) = default;
 };
+
 template <class Traits> class JournalTransaction {
     friend class JournalWriter<Traits>;
     std::shared_ptr<detail::WriterState<Traits>> state_;
     TransactionId id_;
     bool ended_ = false;
+
     JournalTransaction(std::shared_ptr<detail::WriterState<Traits>> state, TransactionId id)
         : state_(std::move(state)), id_(id) {}
+
     void live() const {
         if (state_) {
             state_->check();
@@ -371,6 +399,7 @@ template <class Traits> class JournalTransaction {
             throw JournalStateError(Misuse::transaction_ended);
         }
     }
+
     void finish() noexcept {
         if (state_ && !ended_) {
             try {
@@ -389,9 +418,11 @@ template <class Traits> class JournalTransaction {
   public:
     JournalTransaction(const JournalTransaction &) = delete;
     JournalTransaction &operator=(const JournalTransaction &) = delete;
+
     JournalTransaction(JournalTransaction &&other) noexcept
         : state_(std::move(other.state_)), id_(other.id_),
           ended_(std::exchange(other.ended_, true)) {}
+
     JournalTransaction &operator=(JournalTransaction &&other) noexcept {
         if (this != &other) {
             finish();
@@ -401,25 +432,35 @@ template <class Traits> class JournalTransaction {
         }
         return *this;
     }
+
     ~JournalTransaction() {
         finish();
     }
+
     void add(base::ByteView record) {
         live();
-        try { state_->add(id_, record); }
-        catch (...) {
-            if (state_->health == WriterHealth::stopped) { state_->staging_failed = id_; }
+        try {
+            state_->add(id_, record);
+        } catch (...) {
+            if (state_->health == WriterHealth::stopped) {
+                state_->staging_failed = id_;
+            }
             throw;
         }
     }
+
     void add_batch(std::span<const base::ByteView> records) {
         live();
-        try { state_->add_batch(id_, records); }
-        catch (...) {
-            if (state_->health == WriterHealth::stopped) { state_->staging_failed = id_; }
+        try {
+            state_->add_batch(id_, records);
+        } catch (...) {
+            if (state_->health == WriterHealth::stopped) {
+                state_->staging_failed = id_;
+            }
             throw;
         }
     }
+
     JournalPosition commit(base::ByteView body = {}) {
         live();
         try {
@@ -431,6 +472,7 @@ template <class Traits> class JournalTransaction {
             throw;
         }
     }
+
     void rollback() {
         live();
         state_->rollback(id_);
@@ -440,8 +482,10 @@ template <class Traits> class JournalTransaction {
 
 template <class Traits> class JournalWriter {
     std::shared_ptr<detail::WriterState<Traits>> state_;
+
     explicit JournalWriter(std::shared_ptr<detail::WriterState<Traits>> state)
         : state_(std::move(state)) {}
+
     auto &state() const {
         if (!state_) {
             throw JournalStateError(Misuse::writer_stopped);
@@ -452,60 +496,75 @@ template <class Traits> class JournalWriter {
 
   public:
     using file = typename Traits::file;
+
     JournalStagingFailure<Traits> staging_failure(TransactionId attempt) const {
-        auto& failed = state();
+        auto &failed = state();
         if (failed.health != WriterHealth::stopped || failed.staging_failed != attempt) {
             throw JournalStateError(Misuse::writer_stopped);
         }
         return {state_, attempt};
     }
-    static JournalWriter resume_after_staging_failure(file source, const typename Traits::lock& held,
-        const typename Traits::process& process, typename Traits::reopener reopen,
-        const JournalStagingFailure<Traits>& input, WriterOptions options = {}) {
+
+    static JournalWriter resume_after_staging_failure(file source,
+                                                      const typename Traits::lock &held,
+                                                      const typename Traits::process &process,
+                                                      typename Traits::reopener reopen,
+                                                      const JournalStagingFailure<Traits> &input,
+                                                      WriterOptions options = {}) {
         const auto owner = process.current();
         if (held.status() != files::LockStatus::held || held.hold() != files::LockHold::alone) {
             throw JournalStateError(Misuse::lock_not_exclusive);
         }
-        if (input.failed_->owner != owner || input.failed_->health != WriterHealth::stopped
-            || input.failed_->staging_failed != input.attempt_) {
+        if (input.failed_->owner != owner || input.failed_->health != WriterHealth::stopped ||
+            input.failed_->staging_failed != input.attempt_) {
             throw JournalStateError(Misuse::opened_before_fork);
         }
         const auto headers = detail::read_headers(source);
         const auto checkpoints = detail::read_checkpoints(source, headers);
         auto named = reopen();
-        if (source.physical() != input.failed_->physical || named.physical() != input.failed_->physical
-            || headers.common != input.failed_->headers.common || headers.journal != input.failed_->headers.journal
-            || !checkpoints.trusted
-            || detail::PositionAccess::end(checkpoints.latest->position) < detail::PositionAccess::end(input.before_.position)) {
+        if (source.physical() != input.failed_->physical ||
+            named.physical() != input.failed_->physical ||
+            headers.common != input.failed_->headers.common ||
+            headers.journal != input.failed_->headers.journal || !checkpoints.trusted ||
+            detail::PositionAccess::end(checkpoints.latest->position) <
+                detail::PositionAccess::end(input.before_.position)) {
             throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
         }
         detail::validate_checkpoint_references(source, headers, input.before_);
         detail::DiscardOutcomes outcomes;
-        const auto scanned = detail::scan(source, headers, checkpoints,
-            base::ByteOffset::at(detail::raw(source.length())), input.before_.position, outcomes,
-            [&](const CommittedTransaction& transaction) {
+        const auto scanned = detail::scan(
+            source, headers, checkpoints, base::ByteOffset::at(detail::raw(source.length())),
+            input.before_.position, outcomes,
+            [&](const CommittedTransaction &transaction) {
                 // Another writer may already have repaired this tail and
                 // committed. Preserve and admit that history; this failed
                 // attempt itself must never have acquired a commit.
                 if (transaction.id == input.attempt_) {
                     throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
                 }
-            }, detail::ScanMode::discard_records);
+            },
+            detail::ScanMode::discard_records);
         if (scanned.ended.end == JournalEnd::damaged) {
             throw JournalDamaged(scanned.ended.found, scanned.ended.good_end);
         }
-        if (owner != process.current()) { throw JournalStateError(Misuse::opened_before_fork); }
+        if (owner != process.current()) {
+            throw JournalStateError(Misuse::opened_before_fork);
+        }
         auto fresh = open(std::move(source), held, process, std::move(reopen), options);
         fresh.prepare();
         return fresh;
     }
-    template<files::File CapturedFile>
-    static JournalWriter recover_open(file source, const typename Traits::lock& held,
-        const typename Traits::process& process, typename Traits::reopener reopen,
-        JournalRecoveryInput<CapturedFile> input, WriterOptions options = {}) {
+
+    template <files::File CapturedFile>
+    static JournalWriter
+    recover_open(file source, const typename Traits::lock &held,
+                 const typename Traits::process &process, typename Traits::reopener reopen,
+                 JournalRecoveryInput<CapturedFile> input, WriterOptions options = {}) {
         const auto owner = process.current();
         const auto check_authority = [&] {
-            if (owner != process.current()) { throw JournalStateError(Misuse::opened_before_fork); }
+            if (owner != process.current()) {
+                throw JournalStateError(Misuse::opened_before_fork);
+            }
             if (held.status() != files::LockStatus::held || held.hold() != files::LockHold::alone) {
                 throw JournalStateError(Misuse::lock_not_exclusive);
             }
@@ -514,19 +573,23 @@ template <class Traits> class JournalWriter {
         const auto headers = detail::read_headers(source);
         auto current = reopen();
         const auto unchanged = [&] {
-            if (!input.suffix_) { return detail::recovery_checksum(source, input.limit_) == input.checksum_; }
-            const auto& suffix = *input.suffix_;
-            return detail::recovery_checksum(source, headers.data) == suffix.headers
-                && detail::recovery_checksum(source, detail::PositionAccess::end(suffix.seed.position),
-                    detail::PositionAccess::commit(suffix.seed.position)) == suffix.boundary
-                && detail::recovery_checksum(source, input.limit_, detail::PositionAccess::resume(suffix.seed.position)) == input.checksum_;
+            if (!input.suffix_) {
+                return detail::recovery_checksum(source, input.limit_) == input.checksum_;
+            }
+            const auto &suffix = *input.suffix_;
+            return detail::recovery_checksum(source, headers.data) == suffix.headers &&
+                   detail::recovery_checksum(
+                       source, detail::PositionAccess::end(suffix.seed.position),
+                       detail::PositionAccess::commit(suffix.seed.position)) == suffix.boundary &&
+                   detail::recovery_checksum(
+                       source, input.limit_,
+                       detail::PositionAccess::resume(suffix.seed.position)) == input.checksum_;
         };
-        if (source.physical() != input.physical_ || current.physical() != input.physical_
-            || input.pin_.physical() != input.physical_
-            || detail::raw(source.length()) != detail::raw(input.limit_)
-            || headers.common != input.headers_.common || headers.journal != input.headers_.journal
-            || headers.data != input.headers_.data
-            || !unchanged()) {
+        if (source.physical() != input.physical_ || current.physical() != input.physical_ ||
+            input.pin_.physical() != input.physical_ ||
+            detail::raw(source.length()) != detail::raw(input.limit_) ||
+            headers.common != input.headers_.common || headers.journal != input.headers_.journal ||
+            headers.data != input.headers_.data || !unchanged()) {
             throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
         }
         detail::validate_position(headers, input.older_.position);
@@ -535,7 +598,9 @@ template <class Traits> class JournalWriter {
         auto latest = detail::encode_slot(input.latest_);
         // Canonical adjacency preserves ordinary slot admission. The latest
         // is odd after one commit, even after two or more; initial is all zero.
-        if (detail::raw(input.latest_.sequence) % 2 == 0) { slots.swap(latest); }
+        if (detail::raw(input.latest_.sequence) % 2 == 0) {
+            slots.swap(latest);
+        }
         base::append(slots, latest);
         auto restored = std::make_shared<detail::WriterState<Traits>>(
             std::move(source), held, process, std::move(reopen), headers,
@@ -548,9 +613,13 @@ template <class Traits> class JournalWriter {
             check_authority();
             restored->file.write_at(headers.layout.body, slots);
             restored->file.sync();
-        } catch (...) { restored->health = WriterHealth::stopped; throw; }
+        } catch (...) {
+            restored->health = WriterHealth::stopped;
+            throw;
+        }
         return JournalWriter(std::move(restored));
     }
+
     static JournalWriter open(file source, const typename Traits::lock &held,
                               const typename Traits::process &process,
                               typename Traits::reopener reopen, WriterOptions options = {}) {
@@ -582,25 +651,32 @@ template <class Traits> class JournalWriter {
             std::move(source), held, process, std::move(reopen), std::move(headers),
             std::move(checkpoints), options));
     }
+
     JournalWriter(const JournalWriter &) = delete;
     JournalWriter &operator=(const JournalWriter &) = delete;
     JournalWriter(JournalWriter &&) = default;
     JournalWriter &operator=(JournalWriter &&) = default;
+
     void prepare() {
         state().prepare();
     }
+
     const JournalHeader &header() const {
         return state().headers.journal;
     }
+
     WriterHealth health() const {
         return state().health;
     }
+
     JournalPosition position() const {
         return state().checkpoint.position;
     }
+
     std::optional<TransactionId> last_commit() const {
         return state().checkpoint.transaction;
     }
+
     JournalTransaction<Traits> begin(TransactionId id) {
         auto &current = state();
         current.healthy();

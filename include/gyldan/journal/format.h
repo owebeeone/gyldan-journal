@@ -21,6 +21,7 @@ inline base::Bytes encode_header(const JournalHeader &header) {
     put(bytes, 60, 4, raw(base::Crc32c::of(base::ByteView(bytes).first(60))));
     return bytes;
 }
+
 inline JournalHeader decode_header(base::ByteView bytes,
                                    catalog::MinorVersion minor = catalog::MinorVersion::of(0)) {
     using namespace detail;
@@ -49,6 +50,7 @@ inline JournalHeader decode_header(base::ByteView bytes,
     }
     return header;
 }
+
 inline catalog::KindDescriptor kind_descriptor() {
     return {catalog::FileKind::journal(),
             catalog::MajorVersion::of(1),
@@ -56,6 +58,7 @@ inline catalog::KindDescriptor kind_descriptor() {
             catalog::largest_header(),
             {catalog::FileRole::root_journal, catalog::FileRole::unit_journal}};
 }
+
 inline catalog::KindMetadata read_kind(const catalog::CommonHeader &common, base::ByteView bytes) {
     try {
         static_cast<void>(decode_header(bytes, common.version.minor));
@@ -72,6 +75,7 @@ inline catalog::KindMetadata read_kind(const catalog::CommonHeader &common, base
     }
     return {catalog::KindCheck::good, {}, catalog::Lifetime::written, {}};
 }
+
 inline catalog::KindReaders kind_readers() {
     catalog::KindReaders readers;
     readers.add(kind_descriptor(), read_kind);
@@ -86,6 +90,7 @@ struct Chunk {
     ChunkCount records_chunks = ChunkCount::of(0);
     base::Bytes commit_body;
 };
+
 namespace detail {
 inline base::Bytes chunk_prefix(TransactionId id, ChunkIndex index, ChunkKind kind,
                                 std::size_t size) {
@@ -96,6 +101,7 @@ inline base::Bytes chunk_prefix(TransactionId id, ChunkIndex index, ChunkKind ki
     return bytes;
 }
 } // namespace detail
+
 inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
                                   const std::vector<base::Bytes> &records) {
     using namespace detail;
@@ -120,6 +126,7 @@ inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
     }
     return bytes;
 }
+
 inline base::Bytes encode_commit(TransactionId id, ChunkIndex index, ChunkCount count,
                                  base::ByteView body) {
     using namespace detail;
@@ -132,9 +139,11 @@ inline base::Bytes encode_commit(TransactionId id, ChunkIndex index, ChunkCount 
     std::copy(body.begin(), body.end(), bytes.begin() + 32);
     return bytes;
 }
+
 inline base::Bytes encode_abort(TransactionId id, ChunkIndex index) {
     return detail::chunk_prefix(id, index, ChunkKind::abort, detail::chunk_header);
 }
+
 inline std::optional<Chunk> decode_chunk(base::ByteView bytes) {
     using namespace detail;
     if (bytes.size() < chunk_header || bytes.size() > payload_limit ||
@@ -181,6 +190,7 @@ inline std::optional<Chunk> decode_chunk(base::ByteView bytes) {
     }
     return at == bytes.size() ? std::optional(std::move(chunk)) : std::nullopt;
 }
+
 inline base::Bytes encode_frame(FrameNumber number, base::ByteView payload) {
     using namespace detail;
     if (payload.size() > payload_limit) {
@@ -195,12 +205,14 @@ inline base::Bytes encode_frame(FrameNumber number, base::ByteView payload) {
         raw(base::Crc32c::of(base::ByteView(bytes).first(frame_header + payload.size()))));
     return bytes;
 }
+
 struct FrameRead {
     Found found;
     std::optional<FrameNumber> number;
     base::Bytes payload;
     base::ByteOffset next;
 };
+
 template <files::File File>
 FrameRead read_frame(const File &file, base::ByteOffset at, base::ByteOffset limit) {
     using namespace detail;
@@ -247,12 +259,14 @@ FrameRead read_frame(const File &file, base::ByteOffset at, base::ByteOffset lim
     return {Found::nothing, FrameNumber::of(get(header, 8, 8)), std::move(rest),
             at + base::ByteCount::bytes(total)};
 }
+
 namespace detail {
 struct Checkpoint {
     SlotSequence sequence;
     JournalPosition position;
     std::optional<TransactionId> transaction;
 };
+
 inline base::Bytes encode_slot(const Checkpoint &checkpoint) {
     base::Bytes bytes(slot_size, 0);
     constexpr std::string_view magic = "GYJEND01";
@@ -267,6 +281,7 @@ inline base::Bytes encode_slot(const Checkpoint &checkpoint) {
     put(bytes, 124, 4, raw(base::Crc32c::of(base::ByteView(bytes).first(124))));
     return bytes;
 }
+
 inline std::optional<Checkpoint> decode_slot(base::ByteView bytes) {
     constexpr std::string_view magic = "GYJEND01";
     if (bytes.size() != slot_size || !std::equal(magic.begin(), magic.end(), bytes.begin()) ||
@@ -288,6 +303,7 @@ inline std::optional<Checkpoint> decode_slot(base::ByteView bytes) {
     }
 }
 } // namespace detail
+
 template <class Traits>
 catalog::Created
 create_journal(catalog::Catalog<Traits> &catalog, const catalog::NamingContext &context,

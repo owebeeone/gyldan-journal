@@ -29,15 +29,18 @@ enum class HeaderFault {
 };
 enum class PositionFault { invalid_encoding, wrong_file, outside_file, invalid_coordinate };
 enum class RecoveryFault { untrusted_commit_boundary, recovery_input_changed };
+
 template <class Fault> class Refusal : public std::runtime_error {
     Fault fault_;
 
   public:
     explicit Refusal(Fault fault) : std::runtime_error("journal refused"), fault_(fault) {}
+
     Fault fault() const noexcept {
         return fault_;
     }
 };
+
 class JournalRefused : public Refusal<HeaderFault> {
     std::optional<catalog::HeaderCheck> check_;
     std::optional<catalog::HeaderDetail> detail_;
@@ -46,40 +49,50 @@ class JournalRefused : public Refusal<HeaderFault> {
     explicit JournalRefused(HeaderFault fault, std::optional<catalog::HeaderCheck> check = {},
                             std::optional<catalog::HeaderDetail> detail = {})
         : Refusal(fault), check_(check), detail_(detail) {}
+
     std::optional<catalog::HeaderCheck> common_check() const noexcept {
         return check_;
     }
+
     const std::optional<catalog::HeaderDetail> &common_detail() const noexcept {
         return detail_;
     }
 };
+
 using JournalRecoveryRefused = Refusal<RecoveryFault>;
 using JournalLimit = Refusal<LimitFault>;
 using InvalidPosition = Refusal<PositionFault>;
+
 class JournalStateError : public std::logic_error {
     Misuse misuse_;
 
   public:
     explicit JournalStateError(Misuse misuse)
         : std::logic_error("journal state does not permit operation"), misuse_(misuse) {}
+
     Misuse misuse() const noexcept {
         return misuse_;
     }
 };
+
 class TooLarge : public std::length_error {
     Oversize which_;
 
   public:
     explicit TooLarge(Oversize which)
         : std::length_error("journal payload too large"), which_(which) {}
+
     Oversize which() const noexcept {
         return which_;
     }
 };
+
 template <class Domain, base::UnsignedRepresentation R>
 class Quantity : public base::TypedNumber<Quantity<Domain, R>, R> {
     friend struct base::NumberAccess;
+
     explicit constexpr Quantity(R value) : base::TypedNumber<Quantity<Domain, R>, R>(value) {}
+
     static constexpr Quantity from_representation(R value) noexcept {
         return Quantity(value);
     }
@@ -96,17 +109,21 @@ using RecordEncoding = Quantity<struct RecordEncodingDomain, std::uint32_t>;
 using ChunkIndex = Quantity<struct ChunkIndexDomain, std::uint32_t>;
 using ChunkCount = Quantity<struct ChunkCountDomain, std::uint32_t>;
 using SlotSequence = Quantity<struct SlotSequenceDomain, std::uint64_t>;
+
 class TransactionId {
     base::Uuid value_;
+
     explicit TransactionId(base::Uuid value) : value_(value) {}
 
   public:
     static TransactionId from_uuid(base::Uuid value) {
         return TransactionId(value);
     }
+
     base::Uuid uuid() const noexcept {
         return value_;
     }
+
     friend auto operator<=>(const TransactionId &, const TransactionId &) = default;
 };
 enum class JournalEnd { clean, torn, damaged };
@@ -129,6 +146,7 @@ enum class Found {
 enum class ChunkKind { records = 1, commit = 2, abort = 3 };
 enum class CommitStage { append, data_sync, slot_write, slot_sync };
 enum class Cleanup { not_attempted, completed, failed };
+
 struct JournalHeader {
     ChainPlace place = ChainPlace::of(0);
     FrameNumber first_frame = FrameNumber::of(0);
@@ -137,6 +155,7 @@ struct JournalHeader {
     RecordEncoding records = RecordEncoding::of(1);
     friend bool operator==(const JournalHeader &, const JournalHeader &) = default;
 };
+
 namespace detail {
 inline constexpr std::size_t kind_size = 64;
 inline constexpr std::size_t frame_header = 32;
@@ -146,9 +165,11 @@ inline constexpr std::size_t slots_size = slot_size * 2;
 inline constexpr std::size_t position_size = 64;
 inline constexpr std::size_t payload_limit = 64U << 20;
 inline constexpr std::array<std::uint8_t, 4> marker{'g', 'j', 'r', 'n'};
+
 template <class N> constexpr auto raw(N value) {
     return base::NumberAccess::raw(value);
 }
+
 inline std::uint64_t get(base::ByteView bytes, std::size_t at, std::size_t width) {
     std::uint64_t value = 0;
     for (std::size_t n = 0; n < width; ++n) {
@@ -156,33 +177,40 @@ inline std::uint64_t get(base::ByteView bytes, std::size_t at, std::size_t width
     }
     return value;
 }
+
 inline void put(base::Bytes &bytes, std::size_t at, std::size_t width, std::uint64_t value) {
     for (std::size_t n = width; n != 0; --n) {
         bytes[at + n - 1] = static_cast<std::uint8_t>(value & 255);
         value >>= 8;
     }
 }
+
 inline base::Uuid uuid_at(base::ByteView bytes, std::size_t at) {
     base::Uuid::Bytes value{};
     std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(at), 16, value.begin());
     return base::Uuid::from_bytes(value);
 }
+
 inline void put_uuid(base::Bytes &bytes, std::size_t at, base::Uuid value) {
     std::copy(value.bytes().begin(), value.bytes().end(),
               bytes.begin() + static_cast<std::ptrdiff_t>(at));
 }
+
 inline std::size_t aligned(std::size_t n) {
     return (n + 7) & ~std::size_t{7};
 }
+
 inline bool zeroes(base::ByteView bytes) {
     return std::ranges::all_of(bytes, [](auto b) { return b == 0; });
 }
+
 inline FrameNumber next(FrameNumber number) {
     if (raw(number) == std::numeric_limits<std::uint64_t>::max()) {
         throw JournalLimit(LimitFault::frame_numbers);
     }
     return FrameNumber::of(raw(number) + 1);
 }
+
 inline std::uint32_t next_chunk(std::uint32_t value) {
     if (value == std::numeric_limits<std::uint32_t>::max()) {
         throw JournalLimit(LimitFault::chunk_numbers);
@@ -191,6 +219,7 @@ inline std::uint32_t next_chunk(std::uint32_t value) {
 }
 struct PositionAccess;
 } // namespace detail
+
 class JournalPosition {
     friend struct detail::PositionAccess;
     catalog::FileId file_;
@@ -199,6 +228,7 @@ class JournalPosition {
     base::ByteOffset resume_;
     FrameNumber resume_frame_;
     base::ByteOffset commit_;
+
     JournalPosition(catalog::FileId file, base::ByteOffset end, FrameNumber next,
                     base::ByteOffset resume, FrameNumber resume_frame, base::ByteOffset commit)
         : file_(file), end_(end), next_(next), resume_(resume), resume_frame_(resume_frame),
@@ -209,6 +239,7 @@ class JournalPosition {
     static JournalPosition decode(base::ByteView);
     friend bool operator==(const JournalPosition &, const JournalPosition &) = default;
 };
+
 namespace detail {
 struct PositionAccess {
     static JournalPosition make(catalog::FileId file, base::ByteOffset end, FrameNumber next,
@@ -216,38 +247,47 @@ struct PositionAccess {
                                 base::ByteOffset commit) {
         return {file, end, next, resume, resume_frame, commit};
     }
+
     static auto file(const JournalPosition &p) {
         return p.file_;
     }
+
     static auto end(const JournalPosition &p) {
         return p.end_;
     }
+
     static auto next(const JournalPosition &p) {
         return p.next_;
     }
+
     static auto resume(const JournalPosition &p) {
         return p.resume_;
     }
+
     static auto resume_frame(const JournalPosition &p) {
         return p.resume_frame_;
     }
+
     static auto commit(const JournalPosition &p) {
         return p.commit_;
     }
 };
 } // namespace detail
+
 struct CommittedTransaction {
     TransactionId id;
     std::vector<base::Bytes> records;
     base::Bytes commit_body;
     JournalPosition end;
 };
+
 struct JournalEnded {
     JournalEnd end;
     JournalPosition good_end;
     Found found;
     base::ByteOffset at;
 };
+
 class JournalDamaged : public std::runtime_error {
     Found found_;
     JournalPosition at_;
@@ -255,13 +295,16 @@ class JournalDamaged : public std::runtime_error {
   public:
     JournalDamaged(Found found, JournalPosition at)
         : std::runtime_error("journal damaged"), found_(found), at_(std::move(at)) {}
+
     Found found() const noexcept {
         return found_;
     }
+
     JournalPosition at() const {
         return at_;
     }
 };
+
 class CommitOutcomeUnknown : public std::runtime_error {
     std::exception_ptr primary_error_;
     CommitStage stage_;
@@ -273,25 +316,32 @@ class CommitOutcomeUnknown : public std::runtime_error {
                          std::exception_ptr error = {})
         : std::runtime_error("journal commit outcome unknown"), primary_error_(primary),
           stage_(stage), cleanup_(cleanup), cleanup_error_(error) {}
+
     std::exception_ptr primary_error() const noexcept {
         return primary_error_;
     }
+
     CommitStage stage() const noexcept {
         return stage_;
     }
+
     Cleanup cleanup() const noexcept {
         return cleanup_;
     }
+
     std::exception_ptr cleanup_error() const noexcept {
         return cleanup_error_;
     }
 };
+
 struct WriterOptions {
     base::ByteCount buffer = base::ByteCount::kibibytes(64);
 };
+
 inline base::ByteCount largest_payload() {
     return base::ByteCount::bytes(detail::payload_limit);
 }
+
 inline base::Bytes JournalPosition::encode() const {
     base::Bytes bytes(detail::position_size, 0);
     detail::put_uuid(bytes, 0, file_.uuid());
@@ -304,6 +354,7 @@ inline base::Bytes JournalPosition::encode() const {
     detail::put(bytes, 60, 4, detail::raw(base::Crc32c::of(base::ByteView(bytes).first(60))));
     return bytes;
 }
+
 inline JournalPosition JournalPosition::decode(base::ByteView bytes) {
     using namespace detail;
     if (bytes.size() != position_size || get(bytes, 56, 4) != 0x4a504f53 ||
