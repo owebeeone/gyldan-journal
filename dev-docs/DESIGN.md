@@ -1,9 +1,9 @@
 # gyldan-journal design
 
-Status: 16 November 2026. First-build design reconciled with
-[REQUIREMENTS.md](REQUIREMENTS.md). New type, method and byte-layout spelling
-below is proposed. The recovery and opening-cost proof obligations remain
-explicit; this document does not claim implementation or runtime validation.
+Status: implementation present 17 November 2026. [API.md](API.md) selects the
+implemented interfaces and bytes, superseding illustrative proposals below.
+[VALIDATION.md](VALIDATION.md) records conformance and remaining integration
+limits; [PROBE_REVIEW.md](PROBE_REVIEW.md) compares the MacBook reference.
 
 ## Responsibility and implementation boundary
 
@@ -39,12 +39,13 @@ hashing or persistent transaction index belongs to the first build.
 outcomes and the no-frame `beyond` comparison. `JournalWriter` exposes header,
 health, `begin`, the last durable position and its transaction UUID. A
 `JournalTransaction` exposes `add`, `commit` and `rollback`. Exact class and
-method spellings remain the requirements' proposed interface.
+method spellings are selected in API.md, including explicit tail preparation.
 
 There is no prepared future-position API. ENG-33 stores the journal's prior
 durable position and last committed identity in a candidate state; ENG-36
 separately stores that state's own transaction UUID, chosen before writing.
-Shared later compares those facts with JRN-62's position and last-commit UUID.
+Shared prepares any unvalidated tail before taking the prior mark, then compares
+those facts with JRN-62's position and last-commit UUID.
 A candidate state never needs to predict its own commit endpoint or encode
 journal internals. `commit` returns the actual durable endpoint after both
 required syncs.
@@ -332,8 +333,13 @@ old active transaction has work proportional to that span; the span is not
 bounded merely by using two slots. The implementation must demonstrate how
 its opening path, deferred reading and conservative refusal meet the required
 bound without silently capping transaction size or adding a persistent index.
-No complete bounded-work recovery algorithm is claimed here. The whole-database
-directory inventory has its separate cost and does not waive this journal rule.
+The implementation makes this boundary explicit: open reads bounded headers,
+slots and anchors, while prepare() or the first begin() scans the potentially
+long resume window before any new append. prepare() is not claimed constant-
+time. Replay is deferred to reader iteration. Counting-file tests separate
+opening byte requests from preparation/iteration work. No transaction-size
+cap or persistent index is introduced. The whole-database directory inventory
+has its separate cost and does not waive the bounded metadata opening rule.
 
 ## Tail classification and recovery
 
@@ -388,7 +394,7 @@ Core supplies opaque payload fixtures; shared adds journal-before-publication,
 per-handle outcome and crash/reopen integration. MemoryFile fault tests cover
 partial writes, both syncs, cut/sync cleanup, nonprefix survival and later
 corruption. Selected real-file, lock and process cases run on macOS, Linux and
-Windows. No runtime tests have been executed by this documentation task.
+Windows. Actual runs and evidence are in VALIDATION.md; this table alone is not evidence.
 
 ## Implementation sequence and completion
 

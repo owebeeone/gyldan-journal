@@ -1,0 +1,200 @@
+# Journal API and byte layout
+
+Selected 17 November 2026 against the implemented Base, Files and Catalog APIs.
+This selects the concrete spelling of the earlier proposed interfaces. See
+PROBE_REVIEW.md for the MacBook probe comparison. The probe's standalone header,
+24-byte frame header and hash-bearing commit format are not binary-compatible.
+
+## Public headers and collaborators
+
+Include `<gyldan/journal/journal.h>` and link `gyldan::journal`. Separate headers
+are types.h, format.h, checkpoint.h, reader.h and writer.h. Production dependencies
+are Base, Files and Catalog only. No OS calls, model schema, file deletion,
+rotation, cryptographic hashing or persistent transaction index is introduced.
+
+`JournalReader<File>` uses a public Files File. `JournalWriter<Traits>` and
+`JournalTransaction<Traits>` have one traits parameter with file, lock, process
+and reopener types. `JournalTraits<File, Lock, Process, Reopen>` is a convenience
+binding. File meets files::File. Lock supplies const status()/hold() and must
+remain exclusively held by the caller. Process supplies const current().
+Reopen is a callable returning a fresh read/write File for the same physical
+journal. `FileReopener<Folder>{&folder, filename}` forwards to public Folder::open.
+
+Writer and transaction handles borrow the held lock and process source; both
+must outlive every handle. Transactions retain shared writer state and therefore
+may outlive the outer writer object. Calls are serialized by the caller. The
+writer acquires/releases no lock and rejects shared, released or inherited
+proofs. File replacement is checked before any failed-sync cleanup truncation.
+
+## Opening and preparation: explicit cost boundary
+
+```cpp
+auto writer = JournalWriter<Traits>::open(file, held_lock, process, reopener, options);
+writer.prepare(); // explicit, potentially long tail inspection/recovery
+// begin() invokes prepare() if it has not already completed.
+auto transaction = writer.begin(id);
+transaction.add(record_bytes);
+auto end = transaction.commit(commit_body);
+```
+
+Open validates bounded common/kind headers, two fixed slots and their commit
+and resume anchor frames. It does not replay history or inspect a long suffix.
+Header size is bounded by Catalog, and an anchor payload by 64 MiB. Thus opening
+work is bounded independently of journal length and the age of an interleaved
+transaction. Queries immediately expose the validated checkpoint and its last
+commit identity. They do not assert that a suffix has been inspected.
+
+Before any new append, prepare() validates the resume-to-snapshot-end window.
+This separate operation can take time proportional to that window, including
+an old interleaved transaction. It discards record bodies and historical outcome
+entries while checking; it retains active assembly statistics. It imposes no
+transaction-size cap and adds no historical index. It restores a checkpoint
+only after validating and syncing the data it will protect. A safe torn cut is
+synced before appending. Damage or an ambiguous checkpoint refuses unchanged.
+Shared should prepare/replay before deciding its durable-before-visible state.
+
+Reader open/open_from capture a file end without replaying frames. Iteration
+performs the actual window scan and never chases growing EOF. A kept position
+stores an earliest-active resume coordinate, so a later commit can recover
+records that preceded the saved commit. Chunks of transactions completed before
+the boundary are suppressed. `beyond(file, position)` reads headers and length,
+never a frame or slot; it is not a validity audit of any suffix.
+
+## Transactions and results
+
+TransactionId wraps Base Uuid without treating nil as absence. Active IDs are
+unique in one writer; completed IDs may be reused. No historical writer UUID
+set or writer outcome query exists. Reader outcome_of answers committed,
+aborted, unfinished or unknown from its observed span, with latest reuse winning.
+Records and commit bodies are opaque owning bytes. An empty record remains an
+entry; no-record transactions and empty commit bodies are valid.
+
+FrameNumber, ChainPlace, FrameFormat, RecordEncoding, ChunkIndex, ChunkCount and
+SlotSequence are distinct Base typed numbers. Explicit of() factories construct
+values; representations are reached through NumberAccess only. RecordEncoding
+is an opaque caller-selected u32 and is never interpreted. WriterOptions::buffer
+is a ByteCount, default 64 KiB; the payload limit is 64 MiB including metadata.
+No record is fragmented. Counter exhaustion is JournalLimit, never wraparound.
+
+CommittedTransaction owns id, records, commit_body and its JournalPosition end.
+Callbacks may consume it; exceptions propagate without changing file bytes.
+JournalEnded reports clean/torn/damaged, last good boundary, a named Found and
+byte offset. Reader protection() separately reports trusted/untrusted checkpoint
+evidence. Readable transactions do not repair an untrusted slot.
+
+## Commit failure contract
+
+All commit encoding, limit checks and allocations for its encoded frames and
+slot finish before its first append. Oversize/state refusals preserve the open
+transaction. Once a provider mutation is attempted, every provider exception
+produces CommitOutcomeUnknown and stops the writer. This includes an unexpected
+exception after a collaborator changed bytes; it cannot masquerade as a definite
+preflight refusal.
+
+CommitOutcomeUnknown is a journal runtime_error, not a fabricated Files I/O
+error. stage() names append/data_sync/slot_write/slot_sync. primary_error()
+preserves the exact original exception_ptr, including a Files IoError's fault,
+code and subject. cleanup()/cleanup_error() independently preserve the result
+of permitted cleanup. This supersedes the illustrative IoError inheritance in
+the earlier proposed interface and retains non-I/O provider causes too.
+
+Only failure of the first/data sync permits a cleanup attempt. Reopen a fresh
+handle through the supplied collaborator, verify physical identity, truncate to
+commit-start (not the transaction's earlier streamed records), and sync. Files'
+failed-open poison is never cleared or bypassed. Failure of append, slot write
+or slot sync performs no cleanup write. Every outcome remains unknown regardless
+of cleanup success. Subsequent begin/add/commit refuse on that writer.
+
+Add failures propagate their original provider error, stop the writer and cannot
+acquire a commit later. Rollback writes an abort only for streamed chunks;
+stopped/foreign-process destruction writes nothing. Every writer/transaction
+operation checks process identity before file access, including queries.
+
+JournalRefused carries a HeaderFault and, for common-envelope refusals,
+common_check()/common_detail() preserving Catalog's named diagnostics.
+JournalDamaged carries Found and an opaque boundary. JournalRecoveryRefused
+names untrusted_commit_boundary, distinct from confirmed frame damage.
+JournalStateError::misuse, TooLarge::which and JournalLimit::fault are named
+values; no caller parses messages.
+
+## Persistent bytes
+
+All numeric fields are big-endian. CRC-32C is reflected Castagnoli with the Base
+initial/final convention. Public runtime structs are never written as native
+memory. The following lengths and offsets describe the selected wire, not a
+second copy of Catalog's common envelope.
+
+### Immutable journal kind header: 64 bytes
+
+| Offset | Width | Field |
+| --- | --- | --- |
+| 0 | 8 | Chain place |
+| 8 | 8 | First frame number |
+| 16 | 16 | Previous file UUID, zero when absent |
+| 32 | 4 | Frame format, current 1 |
+| 36 | 4 | Opaque record encoding |
+| 40 | 20 | Reserved zero in current minor |
+| 60 | 4 | CRC-32C of bytes before this checksum |
+
+Common kind major/minor is 1.0. The first build creates only the first chain
+file, with no previous file. Handle parents remain Catalog fields and never
+become a file predecessor. Newer minor kind headers may add bounded optional
+bytes before their final CRC; known fields remain at these offsets.
+
+### Frame: 32-byte header, payload, zero padding to eight bytes
+
+| Offset | Width | Field |
+| --- | --- | --- |
+| 0 | 4 | Marker `gjrn` |
+| 4 | 4 | Payload length, at most 64 MiB |
+| 8 | 8 | Frame number |
+| 16 | 4 | CRC-32C over header with this field zero, then payload |
+| 20 | 12 | Reserved zero |
+
+Padding is not CRC-covered and must independently be zero. A sound frame at the
+wrong next number is damage even at EOF. Ordinary replay never skips corruption.
+Unprotected bad bytes with later sound frames are torn only if no justified
+later commit is present; the diagnostic pass emits no transaction across a gap.
+Protected-prefix damage is never a torn write.
+
+### Chunk: 24-byte prefix and kind-specific body
+
+Prefix: transaction UUID (16), chunk index (u32), kind (u8: records 1, commit 2,
+abort 3), reserved zero (3). Records body is count (u32), then length (u32) and
+bytes for each whole record. Commit body is record-chunk count (u32), body length
+(u32), then body bytes. Abort has no body. There is no cryptographic digest.
+A single record or commit body can hold at most 64 MiB minus 32 bytes.
+
+### Opaque position: 64 bytes
+
+File UUID at 0, endpoint u64 at 16, next frame u64 at 24, resume offset u64 at
+32, resume frame u64 at 40, commit-frame offset u64 at 48, `JPOS` at 56 and
+CRC-32C over bytes 0..59 at 60. JournalPosition::encode/decode own this format;
+callers retain the value without manufacturing or interpreting coordinates.
+Copied folders keep persisted identities/positions; the caller selects the local
+instance. No global registry or prefix hash is introduced.
+
+### Alternating end slots: 128 bytes each, after immutable headers
+
+| Offset | Width | Field |
+| --- | --- | --- |
+| 0 | 8 | `GYJEND01` |
+| 8 | 8 | Slot sequence |
+| 16 | 4 | Has-commit flag, 0 or 1 |
+| 20 | 4 | Reserved zero |
+| 24 | 64 | Encoded position |
+| 88 | 16 | Last transaction UUID; zero when absent, or a valid nil ID when present |
+| 104 | 20 | Reserved zero |
+| 124 | 4 | CRC-32C over bytes 0..123 |
+
+Creation writes two identical sequence-zero/no-commit slots. Commit sequence n
+writes slot n modulo two, after the data sync, then syncs again. Except the
+initial pair, both slots must be valid with adjacent sequences and matching
+slot parity. An invalid/missing slot can hide a newer acknowledgement: do not
+select the older one and truncate. Valid references beyond EOF or to damaged
+anchor frames are damage. The frame area begins after both slots.
+
+CRC-valid metadata is not a whole-history audit and cannot detect arbitrary
+corruption in bytes that have not been read. Iteration checks those frames.
+Checksums are corruption checks, not cryptographic tamper detection. Files'
+actual native durability limitations remain in its own validation report.

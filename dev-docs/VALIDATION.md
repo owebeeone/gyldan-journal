@@ -1,0 +1,88 @@
+# Journal validation
+
+17 November 2026. The implementation, selected API and MacBook probe review
+are present. The final 48-check platform/sanitizer results are recorded below
+when complete. This report distinguishes generic journal conformance from
+shared-engine integration and actual device durability acceptance.
+
+## Delivered surface
+
+The project is header-only C++23 with the exported gyldan::journal target.
+Its only production dependencies are Base, Files and Catalog. It contains no
+OS calls, preprocessor conditionals, model structures, crypto hashes, historical
+writer UUID index, journal deletion, rotation or compaction API.
+
+Headers provide semantic types and errors, immutable kind header, frame/chunk
+and end-slot codecs, opaque saved positions, lazy readers, buffered/interleaved
+transaction handles, caller-owned lock/process proofs, conservative recovery
+and the actual journal kind reader consumed by Catalog.
+
+The Mac-only probe supplied useful format/assembly/buffering test ideas. Its
+old common header, frame layout, hash-bearing commits, historical deduplication,
+full-file open scan, one-sync commit and truncation policy were replaced to
+satisfy the current requirements. No scratch tree was copied or required.
+
+## Conformance evidence
+
+| Area | Exercised behavior |
+| --- | --- |
+| Catalog handoff | Root database/unit UUID equality; root and child journal creation; child handle ancestry independent of previous file; immutable kind reader reports written without reading frames; exact common-header refusal details preserved. |
+| Wire codecs | Independent 64-byte kind/frame golden vectors; big-endian fields and CRC-32C; whole records, empty entries, empty commits and commit bodies; malformed/truncated lengths and deterministic mutation corpus; no SHA-256 field. |
+| Transaction assembly | Interleaving in commit order, record order, rollback and destruction, unfinished transactions, active-ID rejection, completed-ID reuse, reader outcomes and prior-completed transaction suppression across a kept resume point. |
+| Commit protocol | Two ordered barriers; exact append/data-sync/slot-write/slot-sync call sequence; data durability established before any surviving slot; preflight oversize refusal leaves the transaction open and writes no bytes. |
+| Failure handling | Append during add remains a known noncommit; every commit failure stage reports unknown and stops; fresh-handle failed-data-sync cleanup; cleanup failure retains original cause; replacement physical file is never truncated; unexpected provider exceptions after writing also report unknown with exact cause. |
+| Protected history | Cuts at every byte of acknowledged bytes refuse unchanged; every byte of an unprotected multi-frame suffix is tested; every partial end-slot update preserves readable data or refuses without mutation; damaged/missing slots never authorize older-slot fallback. |
+| Tail classification | Wrong frame number at EOF and sound malformed commit count are damage; nonprefix survival with later unfinished frames can be torn; a justified later commit makes the gap damage; ordinary replay never emits across the gap. |
+| Real file worlds | The same typed tests run on public Files memory/native bindings, including creation, commits, replay, positions, tail preparation, ancestry, slot refusal, protected damage and shared-lock rejection. |
+| Fork/lifetime | Every writer/transaction operation refuses an injected child identity; child destruction changes no bytes or parent writer health; transactions retain shared writer state while borrowing caller lock/process lifetimes. |
+| Resource bounds | Payloads capped at 64 MiB; oversized record/body preflight; checked frame counter exhaustion; mutable slot/header truncation cannot masquerade as a clean empty journal. |
+| Build/package | Warnings as errors, isolated public-header compilation, shared source rules, multi-TU executable, subdirectory and installed-package consumers. The actual memory consumer creates, commits and reads without linking native objects. |
+
+Crash tests use Files' owned CrashState/CrashSelection API, including nonprefix
+survival. The append-only durable_bytes inspector is deliberately not used on
+journals with positional end-slot updates. Corruption/truncation fixtures are
+separate from crash choices constrained by successful durability barriers.
+
+## Opening-work proof boundary
+
+Counting-file tests compare a short history with fifty times as many commits
+and with a further 500-frame unprotected suffix. Writer open requests the same
+808 bytes in these fixtures: bounded headers, slots and commit anchors, with
+no mutation. The worst-case bound is headers of at most 64 KiB, fixed slot
+metadata and at most four anchor frames, each bounded by the 64 MiB payload
+limit. It is independent of total history and an old transaction's age.
+
+Explicit prepare(), or the first begin(), performs the separate resume-window
+scan when necessary. The test observes that scan's additional bytes rather
+than hiding them inside opening. Preparation discards record bodies and old
+outcome entries, retaining active statistics. No hidden transaction-size cap
+or persistent index is introduced. Reader replay is deferred to iteration.
+The no-frame beyond comparison requests only the 168-byte current root header.
+
+Bounded opening is not a full historical integrity audit. Frame validation
+occurs when that span is read. CRC-32C is a corruption checksum, not a promise
+against malicious replacement of data and checksums together.
+
+## Limits and downstream integration
+
+The caller must keep the correct exclusive unit lock, process source and
+reopener dependencies alive until all writer/transaction handles are gone.
+Calls on one writer are serialized; borrowed proof is not a global writer
+registry. Completed-ID reuse is supported; globally fresh attempt UUIDs remain
+the caller's policy.
+
+Shared must prepare/replay the selected journal before taking the prior durable
+mark and deciding visible state. Actual engine/shared durable-before-visible
+publication integration is not claimed: those consumers are separate members.
+Journal's prior mark plus own-transaction identity API is available for that work.
+
+The native tests establish functional behavior, not actual power-cut survival
+on every device/controller. Files' documented Windows recursive-directory
+creation and other native durability acceptance limits remain in that owner's
+report. Test directories are prepared by the harness. Rotation, group commit,
+fragmentation and history indexes remain deferred as specified.
+
+## Final GCI results
+
+Pending completion of the final matrix and sanitizer runs. No GitHub Actions
+run is triggered or checked by this work, and no test is disabled or skipped.

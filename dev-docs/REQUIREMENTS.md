@@ -349,7 +349,14 @@ what a record means.
   for a fork without making one. A reader changes no file (JRN-47), and
   nothing is asked of it after a fork.
 
-## Interface (proposed)
+## Interface (historical proposal)
+
+The implemented spelling is selected in [API.md](API.md). In particular, writer
+traits carry the supplied File/held-lock/process/reopener collaborators; bounded
+open is separate from prepare() and iteration, and CommitOutcomeUnknown retains
+the exact provider exception rather than requiring an invented I/O error. The
+illustrative code below is not the current header interface. Requirements above
+remain authoritative.
 
 Namespace `gyldan::journal`.
 
