@@ -400,7 +400,7 @@ enum class Misuse {                                                             
 };
 enum class Oversize { record, commit_body };                                         // JRN-39
 enum class Beyond { nothing_more, more, journal_is_shorter };                        // JRN-61
-enum class RecoveryFault { untrusted_commit_boundary };                              // JRN-55
+enum class RecoveryFault { untrusted_commit_boundary, recovery_input_changed };      // JRN-55
 
 struct CommittedTransaction {
     TransactionId id;

@@ -123,3 +123,41 @@ tail, reject damage within the required prefix, and preserve full-scan damage
 semantics. Prefix scans use the same captured start, EOF and frame validation;
 they are evidence only for the committed prefix where the visitor stops. This
 local extension result does not extend the separately recorded GCI matrix.
+
+## Explicit checkpoint repair and staging resume
+
+The subsequent owner-issued recovery interfaces pass the complete **60/60**
+Journal checks on MSVC 19.44 Debug in `build/shared-adapter-agent`. Memory and
+native fixtures cover clean full-input repair of torn slots, unchanged complete
+frame bytes, logical refusal before effects, post-capture changes, and refusal
+to truncate torn/malformed data or ignore a surviving slot's missing protected
+bytes. Definite staging-failure tests perform an actual three-byte append before
+throwing, retain the stopped writer, and open a fresh writer that preserves an
+independent intervening commit. The old stopped writer never becomes healthy.
+The same fixtures reject a byte-for-byte copied journal with a different
+physical identity; commit-phase failures cannot issue a staging-recovery proof.
+
+These local tests include source rules, isolated headers and source/install
+consumers. They do not extend the earlier GCI platform matrix or replace its
+separate durability qualifications.
+
+## Certified-suffix repair and recovered native assemblies
+
+The complete **68/68** checks pass on Windows 11 x64 NTFS, MSVC 19.44 Debug
+and Release with warnings treated as errors in `build/shared-adapter-agent`.
+Memory and native read-fence fixtures forbid
+all old record-frame reads while qualifying and consuming a certified-suffix
+repair proof. They cover one or both torn checkpoint slots, unchanged frame
+bytes, changed headers/slots, seed boundary, suffix, EOF and physical identity,
+and refusal of torn required data or a surviving slot's missing protected
+claim. Full-input and full-scan damage checks still pass.
+
+Fresh-writer tests recover unfinished native assemblies with native abort
+frames, including an acknowledged checkpoint at EOF whose resume still points
+to an unfinished transaction. They preserve an independent intervening commit
+and prove that two later commits' saved positions equal full-reader positions.
+The composed Shared native fault fixture additionally performs a complete
+record chunk followed by a real partial write, retries twice in the same open
+session, then reconstructs from journals alone and observes the latest value.
+That composed test passes locally on MSVC Debug; it is separate from this
+Journal suite and does not extend the earlier cross-platform matrix.

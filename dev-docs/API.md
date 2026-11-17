@@ -53,6 +53,77 @@ only after validating and syncing the data it will protect. A safe torn cut is
 synced before appending. Damage or an ambiguous checkpoint refuses unchanged.
 Shared should prepare/replay before deciding its durable-before-visible state.
 
+Preparation also terminates unfinished native assemblies recovered from an
+earlier writer by appending native abort frames with their next chunk indices.
+It never aborts pending transactions owned by the current prepared writer.
+These frames preserve intervening commits and make later saved positions agree
+with full replay; they add no model record, transaction UUID or extra commit
+barrier. The next normal commit barrier covers the appended abort frames.
+
+### Explicit clean-input checkpoint repair
+
+Ordinary `open` remains strict when an end slot is damaged. An explicitly
+authorized recovery controller validates its complete logical source plan, then
+obtains an owner-bound proof:
+
+```cpp
+auto input = JournalReader<File>::open(read_only_file)
+    .recovery_input(validate_every_complete_logical_transaction);
+auto writer = JournalWriter<Traits>::recover_open(
+    writable_file, held_lock, process, reopener, std::move(input), options);
+```
+
+`recovery_input` consumes a reader captured from the beginning. A reader opened
+from a saved position cannot qualify; a historical-prefix scan cannot substitute
+for the required complete scan. It requires clean captured native EOF, validates
+every decodable slot's protected references, and visits every complete
+transaction. Logical refusal, torn or malformed data and missing protected bytes
+leave every byte unchanged. The opaque move-only proof retains the original
+physical pin, exact EOF, headers and a bounded-read checksum of the full input.
+`recover_open` revalidates exclusive/process authority, the reopened physical
+identity and unchanged capture before effects. It syncs covered data, restores a
+canonical adjacent pair naming the final two complete commits (or initial/last),
+then syncs the slots. It never truncates. Changed captures refuse with
+`recovery_input_changed`. Sync/write failures retain their provider error;
+another explicit clean capture can retry an interrupted slot repair.
+
+An independently certified prefix can instead qualify only its required suffix:
+
+```cpp
+auto input = JournalReader<File>::open_from(read_only_file, seed)
+    .recovery_input_from(seed, preceding_transaction, validate_suffix_transaction);
+```
+
+The caller must already hold evidence for the complete prefix represented by
+`seed`. Journal validates the saved native commit/resume boundary and preceding
+UUID, then scans the captured resume-to-EOF suffix with normal frame checks and
+no historical outcome index. It still refuses a torn required suffix or a valid
+checkpoint claiming missing bytes. It checks older protected coordinates without
+rereading prefix records. The opaque proof fingerprints headers/slots, the seed
+commit boundary and the required suffix separately; `recover_open` rechecks those
+same regions, physical identity and exact EOF before any mutation. It does not
+checksum or decode record frames before the required resume window. An
+interleaved saved position can require a window beginning before its own commit;
+a noninterleaved position begins at that commit's end. Ordinary full-input
+recovery and full reader scans retain their complete validation rules.
+
+For a sealed-restart certificate, use the certificate's replay-before position
+and replay-previous UUID. The represented-before position would include a
+pre-cut transaction in the suffix and is not the restart boundary.
+
+### Definite staging failure and a fresh writer
+
+Only a stopped `add`/`add_batch` path can issue
+`writer.staging_failure(failed_transaction)`. This opaque copyable proof pins the
+failed native state and its previously acknowledged boundary. It does not make
+that stopped writer usable. Under a newly held matching exclusive proof,
+`JournalWriter<Traits>::resume_after_staging_failure(file, held, process,
+reopener, proof, options)` opens and prepares a fresh writer. It verifies the
+same physical journal and preserved acknowledged prefix, refuses a commit of
+the failed UUID, and retains valid intervening commits by other writers. Only
+the usual safely uncommitted torn suffix may be cut. Commit-phase failures
+cannot manufacture this staging proof and retain their unknown-outcome rules.
+
 Reader open/open_from capture a file end without replaying frames. Iteration
 performs the actual window scan and never chases growing EOF. A kept position
 stores an earliest-active resume coordinate, so a later commit can recover

@@ -10,6 +10,39 @@ namespace f = gyldan::files;
 namespace b = gyldan::base;
 using Count = b::ByteCount;
 using Offset = b::ByteOffset;
+struct RecoveryReadFence {
+    Offset data;
+    Offset boundary;
+    Offset suffix;
+    std::vector<f::ByteRange> writes;
+};
+template<class File> struct RecoveryFenceFile {
+    File file;
+    std::shared_ptr<RecoveryReadFence> fence;
+    auto length() const { return file.length(); }
+    b::Bytes read(Offset at, Count count) const {
+        const auto end = at + count;
+        const bool header = end <= fence->data;
+        const bool boundary = at >= fence->boundary && end <= fence->suffix;
+        const bool suffix = at >= fence->suffix;
+        if (!header && !boundary && !suffix) { throw std::logic_error("recovery crossed independently admitted prefix"); }
+        return file.read(at, count);
+    }
+    void append(b::ByteView bytes) { file.append(bytes); }
+    void write_at(Offset at, b::ByteView bytes) { fence->writes.push_back({at, Count::bytes(bytes.size())}); file.write_at(at, bytes); }
+    auto sync() { return file.sync(); }
+    void truncate(Count count) { file.truncate(count); }
+    auto allocate(Count count) { return file.allocate(count); }
+    void make_read_only() { file.make_read_only(); }
+    auto physical() const { return file.physical(); }
+    auto names() const { return file.names(); }
+};
+template<class Folder> struct RecoveryFenceReopen {
+    Folder* folder;
+    f::FileName name;
+    std::shared_ptr<RecoveryReadFence> fence;
+    auto operator()() const { return RecoveryFenceFile<typename Folder::file>{folder->open(name), fence}; }
+};
 static b::Uuid uuid(std::uint64_t n) {
     b::Uuid::Bytes bytes{};
     for (std::size_t at = 0; at < 8; ++at) {
@@ -97,7 +130,7 @@ template <class World> class JournalContract : public ::testing::Test {
 };
 using Worlds = gyldan::testing::WorldList<MemoryWorld, DiskWorld>;
 GYLDAN_WORLD_TESTS(JournalContract, Worlds);
-struct AppendFault { bool next = false; };
+struct AppendFault { bool next = false; Count prefix = Count::bytes(3); };
 template<class File> struct StagingFaultFile {
     File file;
     std::shared_ptr<AppendFault> fault;
@@ -105,7 +138,7 @@ template<class File> struct StagingFaultFile {
     auto read(Offset at, Count count) const { return file.read(at, count); }
     void append(b::ByteView data) {
         if (std::exchange(fault->next, false)) {
-            file.append(data.first(std::min<std::size_t>(data.size(), 3)));
+            file.append(data.first(std::min<std::size_t>(data.size(), static_cast<std::size_t>(b::NumberAccess::raw(fault->prefix)))));
             throw f::IoError(f::IoFault::append, std::make_error_code(std::errc::io_error),
                              f::IoSubject::system(f::SystemResource::address_space));
         }
@@ -142,18 +175,53 @@ TYPED_TEST(JournalContract, DefiniteStagingFailureResumesWithFreshWriterAndPrese
     auto input = writer.staging_failure(tx(2));
     failed.rollback();
     EXPECT_EQ(writer.health(), j::WriterHealth::stopped);
+    const auto copied_name = f::FileName::from_native("copied-failed.jrnl");
+    const auto original_file = this->folder.open(this->filename);
+    const auto copied_bytes = original_file.read(Offset::zero(), original_file.length());
+    this->folder.create(copied_name, [&](auto& copied) { copied.append(copied_bytes); });
+    const Reopen copied{&this->folder, copied_name, fault};
+    EXPECT_EQ(gyldan::testing::reason_of(&j::JournalRecoveryRefused::fault, [&] {
+        Writer::resume_after_staging_failure(copied(), this->held, this->process, copied, input);
+    }), j::RecoveryFault::recovery_input_changed);
+    EXPECT_EQ(copied().read(Offset::zero(), Count::bytes(copied_bytes.size())), copied_bytes);
     // An independent writer can repair and commit before the original caller
     // retries. The old opaque failure proof must preserve this entire history.
     auto independent = Writer::open(reopen(), this->held, this->process, reopen);
-    auto other = independent.begin(tx(3)); other.add(b::view_of("intervening")); other.commit();
+    auto other = independent.begin(tx(3)); other.add(b::view_of("intervening")); const auto other_end = other.commit();
     auto resumed = Writer::resume_after_staging_failure(reopen(), this->held, this->process, reopen, input);
     EXPECT_EQ(resumed.last_commit(), tx(3));
     EXPECT_EQ(writer.health(), j::WriterHealth::stopped);
-    auto next = resumed.begin(tx(4)); next.add(b::view_of("same session retry")); next.commit();
+    auto next = resumed.begin(tx(4)); next.add(b::view_of("same session retry")); const auto next_end = next.commit();
+    auto later = resumed.begin(tx(5)); later.add(b::view_of("second later commit")); const auto later_end = later.commit();
     const auto all = this->read_all();
-    ASSERT_EQ(all.size(), 3U);
-    EXPECT_EQ(all[0].id, tx(1)); EXPECT_EQ(all[1].id, tx(3)); EXPECT_EQ(all[2].id, tx(4));
+    ASSERT_EQ(all.size(), 4U);
+    EXPECT_EQ(all[0].id, tx(1)); EXPECT_EQ(all[1].id, tx(3)); EXPECT_EQ(all[2].id, tx(4)); EXPECT_EQ(all[3].id, tx(5));
+    EXPECT_EQ(all[1].end, other_end); EXPECT_EQ(all[2].end, next_end); EXPECT_EQ(all[3].end, later_end);
     EXPECT_THROW(writer.staging_failure(tx(3)), j::JournalStateError);
+}
+TYPED_TEST(JournalContract, FreshPreparationFinalizesRecoveredInterleavingAtCheckpointEof) {
+    this->create();
+    using Reopen = FaultReopen<typename TestFixture::Folder>;
+    using File = StagingFaultFile<typename TestFixture::File>;
+    using Traits = j::JournalTraits<File, typename TestFixture::Lock, f::FixedProcess, Reopen>;
+    using Writer = j::JournalWriter<Traits>;
+    auto fault = std::make_shared<AppendFault>();
+    const Reopen reopen{&this->folder, this->filename, fault};
+    auto writer = Writer::open(reopen(), this->held, this->process, reopen, {Count::bytes(1)});
+    auto abandoned = writer.begin(tx(1)); abandoned.add(b::view_of("active before acknowledged commit"));
+    auto acknowledged = writer.begin(tx(2)); const auto kept = acknowledged.commit();
+    EXPECT_LT(j::detail::PositionAccess::resume(kept), j::detail::PositionAccess::end(kept));
+    fault->next = true; fault->prefix = Count::zero();
+    EXPECT_THROW(abandoned.add(b::view_of("nothing emitted")), f::IoError);
+    auto proof = writer.staging_failure(tx(1)); abandoned.rollback();
+    EXPECT_EQ(reopen().length(), Count::bytes(j::detail::raw(j::detail::PositionAccess::end(kept))));
+    auto resumed = Writer::resume_after_staging_failure(reopen(), this->held, this->process, reopen, proof);
+    auto next = resumed.begin(tx(3)); next.add(b::view_of("after recovered abort")); const auto ended = next.commit();
+    auto reader = this->reader();
+    std::vector<j::CommittedTransaction> all;
+    EXPECT_EQ(reader.for_each_committed([&](auto committed) { all.push_back(std::move(committed)); }).end, j::JournalEnd::clean);
+    ASSERT_EQ(all.size(), 2U); EXPECT_EQ(all.front().end, kept); EXPECT_EQ(all.back().end, ended);
+    EXPECT_EQ(reader.outcome_of(tx(1)), j::Outcome::aborted);
 }
 TYPED_TEST(JournalContract, ExplicitHistoricalPrefixIgnoresOnlyLaterProtectedTail) {
     this->create();
@@ -310,6 +378,118 @@ TYPED_TEST(JournalContract, InvalidEndSlotRefusesWriterAndLeavesEveryByte) {
     auto read = this->reader();
     EXPECT_EQ(read.protection(), j::Protection::untrusted);
     EXPECT_EQ(this->read_all().size(), 1U);
+}
+TYPED_TEST(JournalContract, BoundedCheckpointRepairReadsOnlyCertifiedBoundaryAndRequiredSuffix) {
+    this->create();
+    auto writer = this->writer();
+    auto old = writer.begin(tx(1)); old.add(b::view_of("obsolete record before certified state")); old.commit();
+    auto represented = writer.begin(tx(2)); represented.add(b::view_of("represented record must not be decoded")); const auto seed = represented.commit();
+    auto required = writer.begin(tx(3)); required.add(b::view_of("required replay transaction")); const auto expected = required.commit();
+    auto file = this->folder.open(this->filename);
+    const auto headers = j::detail::read_headers(file);
+    const auto complete = file.read(Offset::zero(), file.length());
+    using File = RecoveryFenceFile<typename TestFixture::File>;
+    using Reopen = RecoveryFenceReopen<typename TestFixture::Folder>;
+    using Traits = j::JournalTraits<File, typename TestFixture::Lock, f::FixedProcess, Reopen>;
+    using Writer = j::JournalWriter<Traits>;
+    for (const bool both : {false, true}) {
+        SCOPED_TRACE(both);
+        file.write_at(Offset::zero(), complete);
+        file.write_at(headers.layout.body, bytes("X"));
+        if (both) { file.write_at(headers.layout.body + Count::bytes(j::detail::slot_size), bytes("X")); }
+        auto fence = std::make_shared<RecoveryReadFence>(RecoveryReadFence{
+            headers.data, j::detail::PositionAccess::commit(seed), j::detail::PositionAccess::resume(seed), {}});
+        const Reopen reopen{&this->folder, this->filename, fence};
+        auto reader = j::JournalReader<File>::open(reopen());
+        std::vector<j::TransactionId> visited;
+        auto proof = std::move(reader).recovery_input_from(seed, tx(2), [&](const auto& transaction) { visited.push_back(transaction.id); });
+        EXPECT_EQ(visited, std::vector{tx(3)});
+        auto repaired = Writer::recover_open(reopen(), this->held, this->process, reopen, std::move(proof));
+        EXPECT_EQ(repaired.last_commit(), tx(3));
+        EXPECT_EQ(repaired.position(), expected);
+        for (const auto& range : fence->writes) {
+            EXPECT_GE(range.from, headers.layout.body);
+            EXPECT_LE(range.from + range.count, headers.data);
+        }
+        EXPECT_EQ(file.read(headers.data, Count::bytes(complete.size() - static_cast<std::size_t>(j::detail::raw(headers.data)))),
+            b::Bytes(complete.begin() + static_cast<std::ptrdiff_t>(j::detail::raw(headers.data)), complete.end()));
+    }
+}
+TYPED_TEST(JournalContract, BoundedCheckpointProofRejectsChangedSuffixEndAndPhysicalFile) {
+    this->create();
+    auto writer = this->writer();
+    auto represented = writer.begin(tx(1)); represented.add(b::view_of("covered by certificate")); const auto seed = represented.commit();
+    auto later = writer.begin(tx(2)); later.add(b::view_of("required suffix")); later.commit();
+    auto file = this->folder.open(this->filename);
+    const auto headers = j::detail::read_headers(file);
+    file.write_at(headers.layout.body, bytes("X"));
+    const auto original = file.read(Offset::zero(), file.length());
+    using File = RecoveryFenceFile<typename TestFixture::File>;
+    using Reopen = RecoveryFenceReopen<typename TestFixture::Folder>;
+    using Traits = j::JournalTraits<File, typename TestFixture::Lock, f::FixedProcess, Reopen>;
+    using Writer = j::JournalWriter<Traits>;
+    auto fence = std::make_shared<RecoveryReadFence>(RecoveryReadFence{
+        headers.data, j::detail::PositionAccess::commit(seed), j::detail::PositionAccess::resume(seed), {}});
+    const Reopen reopen{&this->folder, this->filename, fence};
+    const auto capture = [&] { return j::JournalReader<File>::open(reopen()).recovery_input_from(seed, tx(1), [](const auto&) {}); };
+    {
+        auto proof = capture();
+        file.write_at(j::detail::PositionAccess::end(seed), bytes("X"));
+        const auto changed = file.read(Offset::zero(), file.length());
+        EXPECT_EQ(gyldan::testing::reason_of(&j::JournalRecoveryRefused::fault, [&] {
+            Writer::recover_open(reopen(), this->held, this->process, reopen, std::move(proof));
+        }), j::RecoveryFault::recovery_input_changed);
+        EXPECT_EQ(file.read(Offset::zero(), file.length()), changed);
+    }
+    file.write_at(Offset::zero(), original);
+    {
+        auto proof = capture(); file.append(bytes("growth"));
+        EXPECT_EQ(gyldan::testing::reason_of(&j::JournalRecoveryRefused::fault, [&] {
+            Writer::recover_open(reopen(), this->held, this->process, reopen, std::move(proof));
+        }), j::RecoveryFault::recovery_input_changed);
+    }
+    file.truncate(Count::bytes(original.size()));
+    {
+        auto proof = capture();
+        const auto copied_name = f::FileName::from_native("copied-bounded.jrnl");
+        this->folder.create(copied_name, [&](auto& copy) { copy.append(original); });
+        const Reopen copied{&this->folder, copied_name, fence};
+        EXPECT_EQ(gyldan::testing::reason_of(&j::JournalRecoveryRefused::fault, [&] {
+            Writer::recover_open(copied(), this->held, this->process, copied, std::move(proof));
+        }), j::RecoveryFault::recovery_input_changed);
+    }
+    {
+        auto proof = capture(); file.write_at(headers.layout.body, bytes("Y"));
+        EXPECT_EQ(gyldan::testing::reason_of(&j::JournalRecoveryRefused::fault, [&] {
+            Writer::recover_open(reopen(), this->held, this->process, reopen, std::move(proof));
+        }), j::RecoveryFault::recovery_input_changed);
+    }
+    file.write_at(Offset::zero(), original);
+    {
+        auto proof = capture(); file.write_at(j::detail::PositionAccess::commit(seed) + Count::bytes(j::detail::frame_header), bytes("X"));
+        EXPECT_EQ(gyldan::testing::reason_of(&j::JournalRecoveryRefused::fault, [&] {
+            Writer::recover_open(reopen(), this->held, this->process, reopen, std::move(proof));
+        }), j::RecoveryFault::recovery_input_changed);
+    }
+    EXPECT_TRUE(fence->writes.empty());
+}
+TYPED_TEST(JournalContract, BoundedCheckpointRepairRefusesTornRequiredDataAndMissingProtectedClaim) {
+    this->create();
+    auto writer = this->writer();
+    auto represented = writer.begin(tx(1)); const auto seed = represented.commit();
+    auto later = writer.begin(tx(2)); later.add(b::view_of("required full data")); later.commit();
+    auto file = this->folder.open(this->filename);
+    const auto headers = j::detail::read_headers(file);
+    // Latest (slot zero) remains valid and claims the truncated required data.
+    file.write_at(headers.layout.body + Count::bytes(j::detail::slot_size), bytes("X"));
+    file.truncate(Count::bytes(j::detail::raw(file.length()) - 1));
+    auto before = file.read(Offset::zero(), file.length());
+    EXPECT_THROW(this->reader().recovery_input_from(seed, tx(1), [](const auto&) {}), j::JournalDamaged);
+    EXPECT_EQ(file.read(Offset::zero(), file.length()), before);
+    // With both slots torn, a damaged suffix still cannot authorize a cut.
+    file.write_at(headers.layout.body, bytes("X")); before = file.read(Offset::zero(), file.length());
+    EXPECT_THROW(this->reader().recovery_input_from(seed, tx(1), [](const auto&) {}), j::JournalDamaged);
+    EXPECT_EQ(file.read(Offset::zero(), file.length()), before);
 }
 TYPED_TEST(JournalContract, ExplicitCleanRecoveryRestoresTornSlotsAndPreservesAllFrames) {
     this->create();
@@ -501,6 +681,7 @@ class MemoryJournal : public JournalContract<MemoryWorld> {
             EXPECT_EQ(static_cast<bool>(error.cleanup_error()), cleanup_fails);
         }
         EXPECT_EQ(writer.health(), j::WriterHealth::stopped);
+        EXPECT_THROW(writer.staging_failure(tx(2)), j::JournalStateError);
         const auto after = file.length();
         if (expected == j::CommitStage::data_sync) {
             EXPECT_EQ(after, before);
@@ -832,7 +1013,11 @@ TEST_F(MemoryJournal, OpeningWorkIsIndependentOfHistoryAndUnprotectedSuffixLengt
     const auto opening = audit->read_bytes;
     long_tail.prepare();
     EXPECT_GT(audit->read_bytes, opening + 30000);
-    EXPECT_TRUE(audit->writes.empty());
+    EXPECT_EQ(audit->writes, std::vector{f::IoFault::append}); // Finalizes the recovered assembly only.
+    auto finalized = this->reader();
+    EXPECT_EQ(finalized.for_each_committed([](const auto&) {}).end, j::JournalEnd::clean);
+    EXPECT_EQ(finalized.outcome_of(tx(1000)), j::Outcome::aborted);
+    EXPECT_EQ(long_tail.last_commit(), tx(100));
     *audit = {};
     EXPECT_EQ(j::JournalReader<AuditedFile>::beyond(
                   AuditedFile(this->folder.open(this->filename), audit), writer.position()),

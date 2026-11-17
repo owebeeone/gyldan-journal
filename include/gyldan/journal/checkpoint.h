@@ -132,7 +132,8 @@ template <files::File File> Checkpoints read_checkpoints(const File &file, const
 }
 template <files::File File>
 void validate_checkpoint_references(const File &file, const Headers &headers,
-                                    const Checkpoint &checkpoint) {
+                                    const Checkpoint &checkpoint,
+                                    const std::optional<JournalPosition>& admitted_prefix = {}) {
     const auto length = base::ByteOffset::at(raw(file.length()));
     const auto &p = checkpoint.position;
     if (PositionAccess::end(p) > length) {
@@ -144,7 +145,14 @@ void validate_checkpoint_references(const File &file, const Headers &headers,
         }
         return;
     }
-    if (PositionAccess::commit(p) >= PositionAccess::end(p)) {
+    if (raw(checkpoint.sequence) == 0 || PositionAccess::commit(p) >= PositionAccess::end(p)) {
+        throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
+    }
+    // Explicit suffix recovery has independent prefix admission. Preserve that
+    // prefix without reading obsolete frames; a later claim still needs its
+    // complete commit and any resume anchor in the required suffix.
+    if (admitted_prefix && PositionAccess::end(p) <= PositionAccess::end(*admitted_prefix)) { return; }
+    if (admitted_prefix && PositionAccess::commit(p) < PositionAccess::end(*admitted_prefix)) {
         throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
     }
     const auto frame = read_frame(file, PositionAccess::commit(p), PositionAccess::end(p));
@@ -160,12 +168,14 @@ void validate_checkpoint_references(const File &file, const Headers &headers,
     if (raw(chunk->index) != raw(chunk->records_chunks)) {
         throw JournalDamaged(Found::commit_mismatch, p);
     }
-    if (PositionAccess::resume(p) < PositionAccess::end(p)) {
+    if (PositionAccess::resume(p) < PositionAccess::end(p)
+        && (!admitted_prefix || PositionAccess::resume(p) >= PositionAccess::end(*admitted_prefix))) {
         const auto anchor = read_frame(file, PositionAccess::resume(p), PositionAccess::end(p));
         if (!anchor.number || *anchor.number != PositionAccess::resume_frame(p)) {
             throw JournalDamaged(anchor.number ? Found::frame_out_of_sequence : anchor.found, p);
         }
-    } else if (PositionAccess::resume_frame(p) != PositionAccess::next(p)) {
+    } else if (PositionAccess::resume(p) == PositionAccess::end(p)
+        && PositionAccess::resume_frame(p) != PositionAccess::next(p)) {
         throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
     }
 }

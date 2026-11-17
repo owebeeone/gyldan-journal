@@ -51,7 +51,8 @@ template <class Traits> struct WriterState {
           owner(identity.current()), physical(file.physical()), headers(std::move(h)),
           checkpoints(std::move(slots)), checkpoint(*checkpoints.latest), options(opts),
           next_frame(PositionAccess::next(checkpoint.position)),
-          prepared(raw(file.length()) == raw(PositionAccess::end(checkpoint.position))) {}
+          prepared(raw(file.length()) == raw(PositionAccess::end(checkpoint.position))
+              && PositionAccess::resume(checkpoint.position) == PositionAccess::end(checkpoint.position)) {}
     void check() const {
         if (process->current() != owner) {
             throw JournalStateError(Misuse::opened_before_fork);
@@ -97,6 +98,20 @@ template <class Traits> struct WriterState {
             if (result.ended.end == JournalEnd::damaged) {
                 throw JournalDamaged(result.ended.found, result.ended.good_end);
             }
+            // These assemblies belong to a previous writer. Its transaction
+            // handles cannot commit after restart/stopping; finalize them
+            // before a new caller UUID or append. Otherwise a full scan keeps
+            // their earliest-active resume coordinate forever while new
+            // checkpoints omit it, producing inconsistent opaque positions.
+            if (!pending.empty()) { throw JournalStateError(Misuse::transaction_already_open); }
+            std::vector<base::Bytes> aborts;
+            aborts.reserve(result.unfinished.size());
+            auto following = result.next;
+            for (const auto& [id, index] : result.unfinished) {
+                const auto next_frame_number = next(following);
+                aborts.push_back(encode_frame(following, encode_abort(id, index)));
+                following = next_frame_number;
+            }
             std::optional<Checkpoint> restored;
             base::Bytes encoded;
             if (result.last_commit) {
@@ -116,7 +131,8 @@ template <class Traits> struct WriterState {
                 checkpoint = *restored;
                 checkpoints = {checkpoint, true};
             }
-            next_frame = result.next;
+            for (const auto& abort : aborts) { file.append(abort); }
+            next_frame = following;
             prepared = true;
         } catch (...) {
             health = WriterHealth::stopped;
@@ -497,12 +513,20 @@ template <class Traits> class JournalWriter {
         check_authority();
         const auto headers = detail::read_headers(source);
         auto current = reopen();
+        const auto unchanged = [&] {
+            if (!input.suffix_) { return detail::recovery_checksum(source, input.limit_) == input.checksum_; }
+            const auto& suffix = *input.suffix_;
+            return detail::recovery_checksum(source, headers.data) == suffix.headers
+                && detail::recovery_checksum(source, detail::PositionAccess::end(suffix.seed.position),
+                    detail::PositionAccess::commit(suffix.seed.position)) == suffix.boundary
+                && detail::recovery_checksum(source, input.limit_, detail::PositionAccess::resume(suffix.seed.position)) == input.checksum_;
+        };
         if (source.physical() != input.physical_ || current.physical() != input.physical_
             || input.pin_.physical() != input.physical_
             || detail::raw(source.length()) != detail::raw(input.limit_)
             || headers.common != input.headers_.common || headers.journal != input.headers_.journal
             || headers.data != input.headers_.data
-            || detail::recovery_checksum(source, input.limit_) != input.checksum_) {
+            || !unchanged()) {
             throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
         }
         detail::validate_position(headers, input.older_.position);
