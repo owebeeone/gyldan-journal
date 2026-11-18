@@ -341,6 +341,66 @@ template <files::File File> class JournalReader {
         detail::validate_checkpoint_references(file_, headers_, claimed);
     }
 
+    // Prove that the captured durable tail is the immediate committed
+    // successor of a saved boundary. The ordinary, uninterrupted transaction
+    // is proven by checkpoint and commit-frame metadata alone.
+    bool latest_commit_follows(const JournalPosition &before,
+                               std::optional<TransactionId> preceding, TransactionId latest,
+                               const JournalPosition &latest_position) const {
+        using detail::PositionAccess;
+        using detail::raw;
+        if (!checkpoints_.trusted || !checkpoints_.latest || !checkpoints_.older ||
+            checkpoints_.latest->transaction != latest ||
+            checkpoints_.latest->position != latest_position) {
+            throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
+        }
+        verify_position(before, preceding);
+        const auto tail_end = PositionAccess::end(latest_position);
+        if (tail_end > limit_) {
+            throw JournalDamaged(Found::protected_data_missing, latest_position);
+        }
+        const auto chunks =
+            detail::validate_checkpoint_references(file_, headers_, *checkpoints_.latest);
+        const auto &older = *checkpoints_.older;
+        const bool older_matches = older.position == before && older.transaction == preceding;
+        if (!older_matches) {
+            detail::validate_checkpoint_references(file_, headers_, older);
+        }
+        const auto before_end = PositionAccess::end(before);
+        const auto older_end = PositionAccess::end(older.position);
+        if (before_end >= tail_end || before_end < older_end ||
+            (before_end == older_end && !older_matches)) {
+            return false;
+        }
+        const auto before_next = raw(PositionAccess::next(before));
+        const auto tail_next = raw(PositionAccess::next(latest_position));
+        if (chunks && older_matches && PositionAccess::resume(before) == before_end &&
+            PositionAccess::resume(latest_position) == tail_end && tail_next > before_next &&
+            tail_next - before_next == std::uint64_t{raw(*chunks)} + 1) {
+            return true;
+        }
+
+        // Preparation can install one checkpoint for several complete tail
+        // commits. Slot sequences alone therefore cannot establish adjacency.
+        // Inspect only this ambiguous suffix, without retaining its records.
+        std::optional<JournalPosition> first_end;
+        std::optional<TransactionId> first_id;
+        detail::DiscardOutcomes discarded;
+        const auto result = detail::scan(
+            file_, headers_, checkpoints_, tail_end, before, discarded,
+            [&](const CommittedTransaction &transaction) {
+                if (!first_id) {
+                    first_id = transaction.id;
+                    first_end = transaction.end;
+                }
+            },
+            detail::ScanMode::discard_records);
+        if (result.ended.end != JournalEnd::clean) {
+            throw JournalDamaged(result.ended.found, result.ended.good_end);
+        }
+        return first_id == latest && first_end == latest_position;
+    }
+
     Protection protection() const noexcept {
         return checkpoints_.trusted ? Protection::trusted : Protection::untrusted;
     }

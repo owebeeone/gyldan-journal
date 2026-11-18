@@ -92,6 +92,7 @@ inline void validate_position(const Headers &headers, const JournalPosition &pos
 struct Checkpoints {
     std::optional<Checkpoint> latest;
     bool trusted;
+    std::optional<Checkpoint> older{};
 };
 
 template <files::File File> Checkpoints read_checkpoints(const File &file, const Headers &headers) {
@@ -134,13 +135,14 @@ template <files::File File> Checkpoints read_checkpoints(const File &file, const
          PositionAccess::next(older.position) >= PositionAccess::next(latest.position))) {
         return {{}, false};
     }
-    return {latest, true};
+    return {latest, true, older};
 }
 
 template <files::File File>
-void validate_checkpoint_references(const File &file, const Headers &headers,
-                                    const Checkpoint &checkpoint,
-                                    const std::optional<JournalPosition> &admitted_prefix = {}) {
+std::optional<ChunkCount>
+validate_checkpoint_references(const File &file, const Headers &headers,
+                               const Checkpoint &checkpoint,
+                               const std::optional<JournalPosition> &admitted_prefix = {}) {
     const auto length = base::ByteOffset::at(raw(file.length()));
     const auto &p = checkpoint.position;
     if (PositionAccess::end(p) > length) {
@@ -150,7 +152,7 @@ void validate_checkpoint_references(const File &file, const Headers &headers,
         if (p != initial_position(headers) || raw(checkpoint.sequence) != 0) {
             throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
         }
-        return;
+        return {};
     }
     if (raw(checkpoint.sequence) == 0 || PositionAccess::commit(p) >= PositionAccess::end(p)) {
         throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
@@ -159,7 +161,7 @@ void validate_checkpoint_references(const File &file, const Headers &headers,
     // prefix without reading obsolete frames; a later claim still needs its
     // complete commit and any resume anchor in the required suffix.
     if (admitted_prefix && PositionAccess::end(p) <= PositionAccess::end(*admitted_prefix)) {
-        return;
+        return {};
     }
     if (admitted_prefix && PositionAccess::commit(p) < PositionAccess::end(*admitted_prefix)) {
         throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
@@ -187,5 +189,6 @@ void validate_checkpoint_references(const File &file, const Headers &headers,
                PositionAccess::resume_frame(p) != PositionAccess::next(p)) {
         throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
     }
+    return chunk->records_chunks;
 }
 } // namespace gyldan::journal::detail

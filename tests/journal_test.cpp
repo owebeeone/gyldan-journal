@@ -344,6 +344,50 @@ TYPED_TEST(JournalContract, FreshPreparationFinalizesRecoveredInterleavingAtChec
     EXPECT_EQ(all.front().end, kept);
     EXPECT_EQ(all.back().end, ended);
     EXPECT_EQ(reader.outcome_of(tx(1)), j::Outcome::aborted);
+    EXPECT_TRUE(reader.latest_commit_follows(kept, tx(2), tx(3), ended));
+}
+
+TYPED_TEST(JournalContract, LatestSuccessorProofDoesNotReadOrdinaryRecordFrames) {
+    this->create();
+    auto writer = this->writer({Count::bytes(1)});
+    const auto beginning = writer.position();
+    auto transaction = writer.begin(tx(1));
+    transaction.add(b::view_of("first record"));
+    transaction.add(b::view_of("second record"));
+    const auto end = transaction.commit();
+    const auto data = j::detail::PositionAccess::end(beginning);
+    const auto tail_commit = j::detail::PositionAccess::commit(end);
+    ASSERT_LT(data, tail_commit);
+    auto fence =
+        std::make_shared<RecoveryReadFence>(RecoveryReadFence{data, tail_commit, tail_commit, {}});
+    using File = RecoveryFenceFile<typename TestFixture::File>;
+    auto reader = j::JournalReader<File>::open(
+        {this->folder.open(this->filename, {f::FileAccess::read_only}), fence});
+    EXPECT_TRUE(reader.latest_commit_follows(beginning, {}, tx(1), end));
+}
+
+TYPED_TEST(JournalContract, LatestSuccessorProofChecksBetweenSparseRecoveredSlots) {
+    this->create();
+    auto file = this->folder.open(this->filename);
+    const auto headers = j::detail::read_headers(file);
+    auto writer = this->writer();
+    const auto first = writer.begin(tx(1)).commit();
+    const auto saved = file.read(headers.layout.body, Count::bytes(2 * j::detail::slot_size));
+    const auto second = writer.begin(tx(2)).commit();
+    const auto third = writer.begin(tx(3)).commit();
+    file.write_at(headers.layout.body, saved);
+    file.sync();
+
+    auto reopened = this->writer();
+    reopened.prepare();
+    ASSERT_EQ(reopened.position(), third);
+    const auto checkpoints = j::detail::read_checkpoints(file, headers);
+    ASSERT_TRUE(checkpoints.older);
+    ASSERT_EQ(checkpoints.older->position, first);
+
+    auto reader = this->reader();
+    EXPECT_FALSE(reader.latest_commit_follows(first, tx(1), tx(3), third));
+    EXPECT_TRUE(reader.latest_commit_follows(second, tx(2), tx(3), third));
 }
 
 TYPED_TEST(JournalContract, ExplicitHistoricalPrefixIgnoresOnlyLaterProtectedTail) {
