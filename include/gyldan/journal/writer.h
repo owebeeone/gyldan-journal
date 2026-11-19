@@ -21,6 +21,22 @@ template <class File, class Lock, class Process, class Reopen> struct JournalTra
 };
 
 namespace detail {
+template <files::File File>
+void rewrite_recovered_frames(File &file, base::ByteOffset from, base::ByteOffset end) {
+    constexpr std::uint64_t rewrite_chunk = 64U << 10;
+    // A failed sync can leave clean cache pages with bytes absent on disk.
+    // Reissue the writes before the sync that authorizes checkpoint protection.
+    while (from < end) {
+        const auto count = base::ByteCount::bytes(std::min(rewrite_chunk, raw(end) - raw(from)));
+        const auto bytes = file.read(from, count);
+        if (bytes.size() != raw(count)) {
+            throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+        }
+        file.write_at(from, bytes);
+        from = from + count;
+    }
+}
+
 struct Pending {
     std::uint32_t index = 0;
     std::uint32_t count = 0;
@@ -137,7 +153,8 @@ template <class Traits> struct WriterState {
                 file.sync();
             }
             if (restored) {
-                // Readability alone never authorizes a checkpoint update.
+                rewrite_recovered_frames(file, PositionAccess::end(checkpoint.position),
+                                         PositionAccess::end(restored->position));
                 file.sync();
                 file.write_at(slot_offset(restored->sequence), encoded);
                 file.sync();
@@ -605,10 +622,12 @@ template <class Traits> class JournalWriter {
         auto restored = std::make_shared<detail::WriterState<Traits>>(
             std::move(source), held, process, std::move(reopen), headers,
             detail::Checkpoints{input.latest_, true}, options);
-        // Full native+caller logical admission and every allocation precede
-        // effects. Never truncate uncertain bytes during checkpoint repair.
+        // Native and caller logical admission precede effects. Never truncate
+        // uncertain bytes during checkpoint repair.
         try {
             check_authority();
+            detail::rewrite_recovered_frames(restored->file, input.protected_end_,
+                                             detail::PositionAccess::end(input.latest_.position));
             restored->file.sync();
             check_authority();
             restored->file.write_at(headers.layout.body, slots);

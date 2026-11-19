@@ -603,10 +603,15 @@ TYPED_TEST(JournalContract, BoundedCheckpointRepairReadsOnlyCertifiedBoundaryAnd
             Writer::recover_open(reopen(), this->held, this->process, reopen, std::move(proof));
         EXPECT_EQ(repaired.last_commit(), tx(3));
         EXPECT_EQ(repaired.position(), expected);
-        for (const auto &range : fence->writes) {
-            EXPECT_GE(range.from, headers.layout.body);
-            EXPECT_LE(range.from + range.count, headers.data);
+        ASSERT_EQ(fence->writes.size(), both ? 2U : 1U);
+        if (both) {
+            const auto &suffix = fence->writes.front();
+            EXPECT_EQ(suffix.from, j::detail::PositionAccess::end(seed));
+            EXPECT_EQ(suffix.from + suffix.count, j::detail::PositionAccess::end(expected));
         }
+        const auto &slots = fence->writes.back();
+        EXPECT_EQ(slots.from, headers.layout.body);
+        EXPECT_EQ(slots.from + slots.count, headers.data);
         EXPECT_EQ(
             file.read(headers.data,
                       Count::bytes(complete.size() -
@@ -1429,6 +1434,59 @@ TEST_F(MemoryJournal, DataBarrierPrecedesAnySlotThatCanSurviveTheCrash) {
     EXPECT_EQ(reopened.last_commit(), tx(1));
     reopened.prepare();
     EXPECT_EQ(reopened.last_commit(), tx(2));
+}
+
+TEST_F(MemoryJournal, RecoveryMakesCleanVolatileFramesDurableBeforeProtectingThem) {
+    this->create();
+    auto writer = this->writer();
+    writer.begin(tx(1)).commit();
+    auto file = this->folder.open(this->filename);
+    const auto fault = std::make_error_code(std::errc::io_error);
+    file.faults().fail_on(f::IoFault::sync_file, f::FailureOrdinal::at(1), fault);
+    file.faults().fail_on(f::IoFault::truncate, f::FailureOrdinal::at(1), fault);
+    auto transaction = writer.begin(tx(2));
+    transaction.add(b::view_of("readable, still volatile"));
+    try {
+        transaction.commit();
+        FAIL() << "commit failure was swallowed";
+    } catch (const j::CommitOutcomeUnknown &error) {
+        EXPECT_EQ(error.stage(), j::CommitStage::data_sync);
+        EXPECT_EQ(error.cleanup(), j::Cleanup::failed);
+    }
+    file.heal();
+    const auto failed_image = file.crash_state().materialize({});
+    const auto stable = failed_image.bytes(file.physical());
+    ASSERT_LT(stable.size(), j::detail::raw(file.length()));
+    ASSERT_EQ(this->read_all().size(), 2U);
+
+    const auto first_recovery_write = file.trace().size();
+    auto audit = std::make_shared<Audit>();
+    auto reopened = j::JournalWriter<AuditedTraits>::open(
+        AuditedFile(this->folder.open(this->filename), audit), this->held, this->process,
+        AuditedReopener{&this->folder, this->filename, audit});
+    EXPECT_EQ(reopened.last_commit(), tx(1));
+    reopened.prepare();
+    EXPECT_EQ(reopened.last_commit(), tx(2));
+    EXPECT_EQ(audit->writes, (std::vector{f::IoFault::write_at, f::IoFault::sync_file,
+                                          f::IoFault::write_at, f::IoFault::sync_file}));
+
+    // Failed writeback can leave clean cache pages whose bytes were never
+    // written to disk. Only bytes explicitly dirtied again by recovery sync.
+    b::Bytes survived(stable.begin(), stable.end());
+    const auto trace = file.trace();
+    for (const auto &event : std::span(trace).subspan(first_recovery_write)) {
+        ASSERT_EQ(event.operation, f::IoFault::write_at);
+        ASSERT_TRUE(event.durable);
+        ASSERT_TRUE(event.affected);
+        const auto from = static_cast<std::size_t>(j::detail::raw(event.affected->from));
+        const auto count = static_cast<std::size_t>(j::detail::raw(event.affected->count));
+        survived.resize(std::max(survived.size(), from + count));
+        std::copy_n(event.after.begin() + from, count, survived.begin() + from);
+    }
+    replace(survived);
+    const auto scan = this->read_all();
+    ASSERT_EQ(scan.size(), 2U);
+    EXPECT_EQ(scan[1].records, (std::vector<b::Bytes>{bytes("readable, still volatile")}));
 }
 
 TEST_F(MemoryJournal, SavedResumeSkipsEarlierCompletedTransactionMissingItsFirstChunks) {

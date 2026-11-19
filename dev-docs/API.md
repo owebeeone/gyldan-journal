@@ -49,8 +49,9 @@ This separate operation can take time proportional to that window, including
 an old interleaved transaction. It discards record bodies and historical outcome
 entries while checking; it retains active assembly statistics. It imposes no
 transaction-size cap and adds no historical index. It restores a checkpoint
-only after validating and syncing the data it will protect. A safe torn cut is
-synced before appending. Damage or an ambiguous checkpoint refuses unchanged.
+after validating the data it will protect, rewriting verified frames beyond
+the protected end and syncing those writes. A safe torn cut is synced before
+appending. Damage or an ambiguous checkpoint refuses unchanged.
 Shared should prepare/replay before deciding its durable-before-visible state.
 
 Preparation also terminates unfinished native assemblies recovered from an
@@ -81,11 +82,12 @@ transaction. Logical refusal, torn or malformed data and missing protected bytes
 leave every byte unchanged. The opaque move-only proof retains the original
 physical pin, exact EOF, headers and a bounded-read checksum of the full input.
 `recover_open` revalidates exclusive/process authority, the reopened physical
-identity and unchanged capture before effects. It syncs covered data, restores a
-canonical adjacent pair naming the final two complete commits (or initial/last),
-then syncs the slots. It never truncates. Changed captures refuse with
-`recovery_input_changed`. Sync/write failures retain their provider error;
-another explicit clean capture can retry an interrupted slot repair.
+identity and unchanged capture before effects. It rewrites the frames between
+the independently protected end and the last complete commit, then syncs. It
+writes and syncs an adjacent slot pair naming the final two complete commits
+(or initial/last). It never truncates. Changed captures refuse with
+`recovery_input_changed`. Sync/write failures retain their provider error.
+Another explicit clean capture can retry an interrupted slot repair.
 
 An independently certified prefix can instead qualify only its required suffix:
 

@@ -323,8 +323,11 @@ not an unfinished suffix merely because the second slot is older.
 A full scan can establish readable transactions but cannot reconstruct every
 lost acknowledgement boundary. If safety is uncertain, opening to write raises
 `untrusted_commit_boundary` without changing bytes. Restoring an end record
-requires validating and syncing its covered data before writing and syncing
-the restored record (JRN-55).
+requires validating its covered data, rewriting frames beyond the independently
+protected end and syncing the data before writing and syncing the restored
+record (JRN-55). Failed writeback can leave bytes readable in clean cache pages
+without persisting them. Reissuing the frame writes gives the recovery barrier
+fresh writes to sync.
 
 JRN-50 and JRN-62 still require opening and initial durable-end reporting
 independent of total journal length. Direct header/slot reads satisfy only the

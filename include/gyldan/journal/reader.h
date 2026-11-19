@@ -15,6 +15,7 @@ template <files::File File> class JournalRecoveryInput {
     File pin_;
     files::PhysicalFile physical_;
     base::ByteOffset limit_;
+    base::ByteOffset protected_end_;
     base::Checksum32 checksum_;
     detail::Headers headers_;
     detail::Checkpoint older_;
@@ -29,12 +30,12 @@ template <files::File File> class JournalRecoveryInput {
     std::optional<Suffix> suffix_;
 
     JournalRecoveryInput(File pin, files::PhysicalFile physical, base::ByteOffset limit,
-                         base::Checksum32 checksum, detail::Headers headers,
-                         detail::Checkpoint older, detail::Checkpoint latest,
-                         std::optional<Suffix> suffix = {})
-        : pin_(std::move(pin)), physical_(physical), limit_(limit), checksum_(checksum),
-          headers_(std::move(headers)), older_(std::move(older)), latest_(std::move(latest)),
-          suffix_(std::move(suffix)) {}
+                         base::ByteOffset protected_end, base::Checksum32 checksum,
+                         detail::Headers headers, detail::Checkpoint older,
+                         detail::Checkpoint latest, std::optional<Suffix> suffix = {})
+        : pin_(std::move(pin)), physical_(physical), limit_(limit), protected_end_(protected_end),
+          checksum_(checksum), headers_(std::move(headers)), older_(std::move(older)),
+          latest_(std::move(latest)), suffix_(std::move(suffix)) {}
 
   public:
     JournalRecoveryInput(const JournalRecoveryInput &) = delete;
@@ -429,12 +430,15 @@ template <files::File File> class JournalReader {
         }
         // A decodable slot claiming damaged protected data cannot be ignored
         // merely because the other slot is torn or a full scan finds less.
+        auto protected_end = headers_.data;
         for (std::size_t index = 0; index < 2; ++index) {
             const auto slot = detail::decode_slot(
                 base::ByteView(slots).subspan(index * detail::slot_size, detail::slot_size));
             if (slot) {
                 detail::validate_position(headers_, slot->position);
                 detail::validate_checkpoint_references(file_, headers_, *slot);
+                protected_end =
+                    std::max(protected_end, detail::PositionAccess::end(slot->position));
             }
         }
         detail::Checkpoint older{SlotSequence::of(0), detail::initial_position(headers_), {}};
@@ -450,6 +454,9 @@ template <files::File File> class JournalReader {
         if (result.ended.end != JournalEnd::clean) {
             throw JournalDamaged(result.ended.found, result.ended.good_end);
         }
+        if (protected_end > detail::PositionAccess::end(latest.position)) {
+            throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
+        }
         if (older.transaction) {
             older.sequence = SlotSequence::of(1);
             latest.sequence = SlotSequence::of(2);
@@ -458,7 +465,7 @@ template <files::File File> class JournalReader {
             detail::recovery_checksum(file_, limit_) != checksum) {
             throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
         }
-        return {std::move(file_),    physical,         limit_,           checksum,
+        return {std::move(file_),    physical,         limit_,           protected_end, checksum,
                 std::move(headers_), std::move(older), std::move(latest)};
     }
 
@@ -491,12 +498,15 @@ template <files::File File> class JournalReader {
         if (slots.size() != detail::slots_size) {
             throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
         }
+        auto protected_end = detail::PositionAccess::end(seed);
         for (std::size_t index = 0; index < 2; ++index) {
             const auto slot = detail::decode_slot(
                 base::ByteView(slots).subspan(index * detail::slot_size, detail::slot_size));
             if (slot) {
                 detail::validate_position(headers_, slot->position);
                 detail::validate_checkpoint_references(file_, headers_, *slot, seed);
+                protected_end =
+                    std::max(protected_end, detail::PositionAccess::end(slot->position));
             }
         }
         detail::Checkpoint older{SlotSequence::of(0), detail::initial_position(headers_), {}};
@@ -511,6 +521,9 @@ template <files::File File> class JournalReader {
                          });
         if (scanned.ended.end != JournalEnd::clean) {
             throw JournalDamaged(scanned.ended.found, scanned.ended.good_end);
+        }
+        if (protected_end > detail::PositionAccess::end(latest.position)) {
+            throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
         }
         if (older.transaction) {
             older.sequence = SlotSequence::of(1);
@@ -527,14 +540,9 @@ template <files::File File> class JournalReader {
             {SlotSequence::of(preceding ? 1 : 0), seed, preceding},
             header_checksum,
             boundary_checksum};
-        return {std::move(file_),
-                physical,
-                limit_,
-                checksum,
-                std::move(headers_),
-                std::move(older),
-                std::move(latest),
-                std::move(bounded)};
+        return {std::move(file_), physical,          limit_,
+                protected_end,    checksum,          std::move(headers_),
+                std::move(older), std::move(latest), std::move(bounded)};
     }
 
     template <class Visit>

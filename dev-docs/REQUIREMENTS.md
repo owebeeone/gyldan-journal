@@ -294,7 +294,8 @@ what a record means.
   named reason `untrusted_commit_boundary`, without changing the file. If
   recovery can safely restore an end record, it first validates and makes
   the covered data durable, then writes and syncs that record. Readable
-  bytes alone are not proof of durability.
+  bytes alone are not proof of durability. Before that data sync it reissues
+  the validated frame writes beyond the independently protected end.
 
 ### Positions
 
