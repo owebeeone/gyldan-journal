@@ -96,7 +96,7 @@ static j::TransactionId tx(std::uint64_t n) {
 
 static c::CommonHeader common() {
     return {c::FileKind::journal(),
-            {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+            gyldan::journal::format_version,
             c::CommonVersion::current(),
             c::DatabaseId::from_uuid(uuid(1)),
             c::FileId::from_uuid(uuid(10)),
@@ -1534,11 +1534,13 @@ TEST(Format, IndependentGoldenFrameAndKindHeader) {
     EXPECT_EQ(*decoded.number, j::FrameNumber::of(7));
     const auto expected = unhex("00000000000000000000000000000000"
                                 "00000000000000000000000000000000"
-                                "00000001fedcba980000000000000000"
-                                "00000000000000000000000002dc7306");
+                                "00000001fedcba980040000800000000"
+                                "00000000000000000000000036751a52");
     j::JournalHeader header;
     header.records = j::RecordEncoding::of(0xfedcba98);
+    header.tree_layout = {64, 8};
     EXPECT_EQ(j::encode_header(header), expected);
+    EXPECT_EQ(j::decode_header(expected), header);
 }
 
 TEST_F(MemoryJournal, EveryPartialSlotUpdatePreservesDataOrRefusesUnchanged) {

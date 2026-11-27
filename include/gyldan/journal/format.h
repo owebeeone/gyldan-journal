@@ -10,6 +10,9 @@ inline base::Bytes encode_header(const JournalHeader &header) {
     if (raw(header.frames) != 1) {
         throw JournalRefused(HeaderFault::unknown_frame_format);
     }
+    if (!header.tree_layout.valid()) {
+        throw JournalRefused(HeaderFault::invalid_tree_layout);
+    }
     base::Bytes bytes(kind_size, 0);
     put(bytes, 0, 8, raw(header.place));
     put(bytes, 8, 8, raw(header.first_frame));
@@ -18,6 +21,8 @@ inline base::Bytes encode_header(const JournalHeader &header) {
     }
     put(bytes, 32, 4, raw(header.frames));
     put(bytes, 36, 4, raw(header.records));
+    put(bytes, 40, 2, header.tree_layout.bplus_node_size);
+    put(bytes, 42, 2, header.tree_layout.radix_node_size);
     put(bytes, 60, 4, raw(base::Crc32c::of(base::ByteView(bytes).first(60))));
     return bytes;
 }
@@ -34,7 +39,7 @@ inline JournalHeader decode_header(base::ByteView bytes,
     if (get(bytes, bytes.size() - 4, 4) != raw(base::Crc32c::of(bytes.first(bytes.size() - 4)))) {
         throw JournalRefused(HeaderFault::bad_checksum);
     }
-    if (raw(minor) == 0 && !zeroes(bytes.subspan(40, bytes.size() - 44))) {
+    if (raw(minor) == 0 && !zeroes(bytes.subspan(44, bytes.size() - 48))) {
         throw JournalRefused(HeaderFault::unused_not_zero);
     }
     if (get(bytes, 32, 4) != 1) {
@@ -44,7 +49,11 @@ inline JournalHeader decode_header(base::ByteView bytes,
     JournalHeader header{
         ChainPlace::of(get(bytes, 0, 8)), FrameNumber::of(get(bytes, 8, 8)),
         previous.is_nil() ? std::nullopt : std::optional(catalog::FileId::from_uuid(previous)),
-        FrameFormat::of(1), RecordEncoding::of(static_cast<std::uint32_t>(get(bytes, 36, 4)))};
+        FrameFormat::of(1), RecordEncoding::of(static_cast<std::uint32_t>(get(bytes, 36, 4))),
+        {get(bytes, 40, 2), get(bytes, 42, 2)}};
+    if (!header.tree_layout.valid()) {
+        throw JournalRefused(HeaderFault::invalid_tree_layout);
+    }
     if ((raw(header.place) == 0) != !header.previous_file) {
         throw JournalRefused(HeaderFault::bad_chain);
     }
@@ -53,7 +62,7 @@ inline JournalHeader decode_header(base::ByteView bytes,
 
 inline catalog::KindDescriptor kind_descriptor() {
     return {catalog::FileKind::journal(),
-            catalog::MajorVersion::of(1),
+            format_version.major,
             base::ByteCount::bytes(detail::kind_size),
             catalog::largest_header(),
             {catalog::FileRole::root_journal, catalog::FileRole::unit_journal}};

@@ -192,3 +192,12 @@ validate_checkpoint_references(const File &file, const Headers &headers,
     return chunk->records_chunks;
 }
 } // namespace gyldan::journal::detail
+
+namespace gyldan::journal {
+// Inspect immutable header words without opening checkpoints or reading frames.
+template <files::File File>
+std::pair<catalog::CommonHeader, JournalHeader> inspect_header(const File &file) {
+    auto headers = detail::read_headers(file);
+    return {std::move(headers.common), headers.journal};
+}
+} // namespace gyldan::journal

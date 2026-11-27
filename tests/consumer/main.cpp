@@ -12,7 +12,7 @@ int main() {
     auto folder = folders.make(f::FolderPath::from_native("journal-consumer"));
     c::Catalog<c::CatalogTraits<f::MemoryFolder>> catalog(folder, j::kind_readers());
     c::CommonHeader header{c::FileKind::journal(),
-                           {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                           gyldan::journal::format_version,
                            c::CommonVersion::current(),
                            c::DatabaseId::from_uuid(id),
                            c::FileId::from_uuid(file_id),
