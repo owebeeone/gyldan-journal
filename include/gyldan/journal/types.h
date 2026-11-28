@@ -2,7 +2,6 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <gyldan/base/tree_layout.h>
 #include <gyldan/catalog/catalog.h>
 
 namespace gyldan::journal {
@@ -26,8 +25,7 @@ enum class HeaderFault {
     unused_not_zero,
     unknown_frame_format,
     bad_chain,
-    common_header,
-    invalid_tree_layout
+    common_header
 };
 enum class PositionFault { invalid_encoding, wrong_file, outside_file, invalid_coordinate };
 enum class RecoveryFault { untrusted_commit_boundary, recovery_input_changed };
@@ -155,11 +153,10 @@ struct JournalHeader {
     std::optional<catalog::FileId> previous_file;
     FrameFormat frames = FrameFormat::of(1);
     RecordEncoding records = RecordEncoding::of(1);
-    base::TreeLayout tree_layout{};
     friend bool operator==(const JournalHeader &, const JournalHeader &) = default;
 };
 
-inline constexpr catalog::FormatVersion format_version{catalog::MajorVersion::of(2),
+inline constexpr catalog::FormatVersion format_version{catalog::MajorVersion::of(1),
                                                        catalog::MinorVersion::of(0)};
 
 namespace detail {

@@ -1534,11 +1534,12 @@ TEST(Format, IndependentGoldenFrameAndKindHeader) {
     EXPECT_EQ(*decoded.number, j::FrameNumber::of(7));
     const auto expected = unhex("00000000000000000000000000000000"
                                 "00000000000000000000000000000000"
-                                "00000001fedcba980040000800000000"
-                                "00000000000000000000000036751a52");
+                                "00000001fedcba980000000000000000"
+                                "00000000000000000000000002dc7306");
     j::JournalHeader header;
     header.records = j::RecordEncoding::of(0xfedcba98);
-    header.tree_layout = {64, 8};
+    EXPECT_EQ(j::format_version.major, c::MajorVersion::of(1));
+    EXPECT_EQ(j::format_version.minor, c::MinorVersion::of(0));
     EXPECT_EQ(j::encode_header(header), expected);
     EXPECT_EQ(j::decode_header(expected), header);
 }
@@ -1741,6 +1742,24 @@ TEST_F(MemoryJournal, CommonHeaderRefusalPreservesCatalogDetailBeforeAnyFrameRea
         EXPECT_EQ(error.common_check(), c::HeaderCheck::unknown_major);
         ASSERT_TRUE(error.common_detail());
         EXPECT_EQ(error.common_detail()->version, c::VersionDomain::common);
+    }
+    EXPECT_EQ(audit->read_bytes, 32U);
+}
+
+TEST_F(MemoryJournal, JournalKindVersionTwoIsRefusedBeforeAnyFrameRead) {
+    this->create();
+    auto file = this->folder.open(this->filename);
+    const auto prefix = file.read(Offset::zero(), c::fixed_prefix_size());
+    EXPECT_EQ(b::Bytes(prefix.begin() + 16, prefix.begin() + 20), (b::Bytes{0, 1, 0, 0}));
+    file.write_at(Offset::at(16), b::Bytes{0, 2, 0, 0});
+    auto audit = std::make_shared<Audit>();
+    try {
+        j::JournalReader<AuditedFile>::open(AuditedFile(this->folder.open(this->filename), audit));
+        FAIL() << "Version 2 journal was accepted";
+    } catch (const j::JournalRefused &error) {
+        EXPECT_EQ(error.fault(), j::HeaderFault::unknown_major);
+        ASSERT_TRUE(error.common_detail());
+        EXPECT_EQ(error.common_detail()->version, c::VersionDomain::kind);
     }
     EXPECT_EQ(audit->read_bytes, 32U);
 }

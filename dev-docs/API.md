@@ -238,14 +238,10 @@ second copy of Catalog's common envelope.
 | 16 | 16 | Previous file UUID, zero when absent |
 | 32 | 4 | Frame format, current 1 |
 | 36 | 4 | Opaque record encoding |
-| 40 | 2 | Handle B+ node capacity |
-| 42 | 2 | Handle radix node width |
-| 44 | 16 | Reserved zero in current minor |
+| 40 | 20 | Reserved zero in current minor |
 | 60 | 4 | CRC-32C of bytes before this checksum |
 
-Common kind major/minor is 2.0. Each tree size is either 8 or 64. The
-header retains these choices if the handle's working copy must be rebuilt.
-The first build creates only the first chain
+Common kind major/minor is 1.0. The first build creates only the first chain
 file, with no previous file. Handle parents remain Catalog fields and never
 become a file predecessor. Newer minor kind headers may add bounded optional
 bytes before their final CRC; known fields remain at these offsets.
