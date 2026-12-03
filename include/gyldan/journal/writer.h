@@ -227,25 +227,58 @@ template <class Traits> struct WriterState {
         // Prepare all incoming records, flush frames and counter transitions
         // before issuing any append. Resource/size refusal leaves the healthy
         // attempt's previously accepted records exactly as they were.
+        std::size_t added = 0;
+        bool overflow = false;
         for (const auto record : records) {
             if (record.size() > payload_limit - 32) {
                 throw TooLarge(Oversize::record);
             }
+            const auto framed = 4 + record.size();
+            if (framed > payload_limit - added) {
+                overflow = true;
+            } else {
+                added += framed;
+            }
         }
-        Pending candidate = state;
-        std::vector<base::Bytes> frames;
+        if (!overflow && added <= payload_limit - state.buffered &&
+            (state.buffered - 28) + added < raw(options.buffer)) {
+            std::vector<base::Bytes> incoming;
+            incoming.reserve(records.size());
+            for (const auto record : records) {
+                incoming.emplace_back(record.begin(), record.end());
+            }
+            state.buffer.reserve(state.buffer.size() + incoming.size());
+            static_assert(std::is_nothrow_move_constructible_v<base::Bytes>);
+            for (auto &owned : incoming) {
+                state.buffer.push_back(std::move(owned));
+            }
+            state.buffered += added;
+            return;
+        }
+        auto index = state.index;
+        auto count = state.count;
+        auto buffered = state.buffered;
+        auto first = state.first;
+        auto first_frame = state.first_frame;
         auto frame = next_frame;
         std::optional<base::ByteOffset> append_at;
         auto frame_bytes = base::ByteCount::bytes(0);
+        std::vector<base::Bytes> frames;
+        std::vector<base::ByteView> chunk_views;
+        chunk_views.reserve(state.buffer.size() + records.size());
+        for (const auto &existing : state.buffer) {
+            chunk_views.push_back(existing);
+        }
         const auto prepare_flush = [&] {
-            if (candidate.buffer.empty()) {
+            if (chunk_views.empty()) {
                 return;
             }
-            const auto index = next_chunk(candidate.index);
-            const auto count = next_chunk(candidate.count);
+            const auto next_index = next_chunk(index);
+            const auto next_count = next_chunk(count);
             const auto following = next(frame);
             auto encoded = encode_frame(
-                frame, encode_records(id, ChunkIndex::of(candidate.index), candidate.buffer));
+                frame, encode_records(id, ChunkIndex::of(index),
+                                      std::span<const base::ByteView>(chunk_views)));
             if (!append_at) {
                 try {
                     append_at = base::ByteOffset::at(raw(file.length()));
@@ -254,28 +287,32 @@ template <class Traits> struct WriterState {
                     throw;
                 }
             }
-            if (!candidate.first) {
-                candidate.first = *append_at + frame_bytes;
-                candidate.first_frame = frame;
+            if (!first) {
+                first = *append_at + frame_bytes;
+                first_frame = frame;
             }
             frame_bytes = frame_bytes + base::ByteCount::bytes(encoded.size());
             frames.push_back(std::move(encoded));
             frame = following;
-            candidate.index = index;
-            candidate.count = count;
-            candidate.buffer.clear();
-            candidate.buffered = 28;
+            index = next_index;
+            count = next_count;
+            chunk_views.clear();
+            buffered = 28;
         };
         for (const auto record : records) {
-            base::Bytes owned(record.begin(), record.end());
-            if (candidate.buffered > payload_limit - 4 - record.size()) {
+            if (buffered > payload_limit - 4 - record.size()) {
                 prepare_flush();
             }
-            candidate.buffer.push_back(std::move(owned));
-            candidate.buffered += 4 + record.size();
-            if (candidate.buffered - 28 >= raw(options.buffer)) {
+            chunk_views.push_back(record);
+            buffered += 4 + record.size();
+            if (buffered - 28 >= raw(options.buffer)) {
                 prepare_flush();
             }
+        }
+        std::vector<base::Bytes> tail;
+        tail.reserve(chunk_views.size());
+        for (const auto view : chunk_views) {
+            tail.emplace_back(view.begin(), view.end());
         }
         try {
             for (const auto &encoded : frames) {
@@ -286,8 +323,13 @@ template <class Traits> struct WriterState {
             health = WriterHealth::stopped;
             throw;
         }
-        static_assert(std::is_nothrow_move_assignable_v<Pending>);
-        state = std::move(candidate);
+        static_assert(std::is_nothrow_move_assignable_v<std::vector<base::Bytes>>);
+        state.index = index;
+        state.count = count;
+        state.buffer = std::move(tail);
+        state.buffered = buffered;
+        state.first = first;
+        state.first_frame = first_frame;
         next_frame = frame;
     }
 

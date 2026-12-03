@@ -1780,3 +1780,143 @@ TEST_F(MemoryJournal, MissingSlotAreaCannotBeReportedAsACleanEmptyJournal) {
         EXPECT_EQ(error.common_check(), c::HeaderCheck::cut_short);
     }
 }
+
+TEST_F(MemoryJournal, AddBatchMultiChunkEquivalenceAndTailIsolation) {
+    auto run_sequence = [&](j::WriterOptions options, bool use_batch) {
+        this->create();
+        auto writer = this->writer(options);
+        auto transaction = writer.begin(tx(1));
+        std::vector<b::Bytes> expected;
+        expected.reserve(1200);
+        for (std::size_t group = 0; group != 400; ++group) {
+            std::array<std::string, 3> scratch{
+                "create-" + std::to_string(group) + "-00000000000000000000000000000000",
+                "field-a-" + std::to_string(group) + "-payload-value-0123456789abcdef",
+                "field-b-" + std::to_string(group) + "-payload-value-fedcba9876543210",
+            };
+            std::array<b::ByteView, 3> views{
+                b::view_of(scratch[0]),
+                b::view_of(scratch[1]),
+                b::view_of(scratch[2]),
+            };
+            for (const auto &item : scratch) {
+                expected.push_back(bytes(item));
+            }
+            if (use_batch) {
+                transaction.add_batch(views);
+            } else {
+                for (const auto view : views) {
+                    transaction.add(view);
+                }
+            }
+            // Overwrite caller storage immediately to verify no dangling views in buffer or tail.
+            for (auto &item : scratch) {
+                std::fill(item.begin(), item.end(), 'X');
+            }
+        }
+        const auto end = transaction.commit(b::view_of("batch-commit"));
+        std::vector<j::CommittedTransaction> committed;
+        EXPECT_EQ(this->reader()
+                      .for_each_committed([&](auto entry) { committed.push_back(std::move(entry)); })
+                      .end,
+                  j::JournalEnd::clean);
+        EXPECT_EQ(committed.size(), 1U);
+        EXPECT_EQ(committed.front().end, end);
+        EXPECT_EQ(committed.front().records, expected);
+        EXPECT_EQ(committed.front().commit_body, bytes("batch-commit"));
+        auto file = this->folder.open(this->filename, {f::FileAccess::read_only});
+        auto raw_bytes = file.read(Offset::zero(), file.length());
+        this->folder.remove(this->filename);
+        return raw_bytes;
+    };
+
+    // Exercise both tiny multi-flush batches and default 64 KiB chunks, confirming byte-identical wire output.
+    for (const auto buffer_bytes : {std::uint64_t{128}, std::uint64_t{64U << 10}}) {
+        const auto single_bytes = run_sequence({Count::bytes(buffer_bytes)}, false);
+        const auto batch_bytes = run_sequence({Count::bytes(buffer_bytes)}, true);
+        EXPECT_EQ(batch_bytes, single_bytes);
+    }
+}
+
+TEST_F(MemoryJournal, AddBatchExactBoundariesAndMidBatchOversizeRefusal) {
+    this->create();
+    // Each record adds 4 + size framed bytes. With buffer = 24 bytes:
+    // record "aaaa" (8 B) + "bbbb" (8 B) = 16 B (< 24, fast path);
+    // next batch "cccc" (8 B) hits 24 B exact boundary and flushes, leaving "dddd" in tail.
+    auto writer = this->writer({Count::bytes(24)});
+    auto transaction = writer.begin(tx(1));
+    std::array<b::ByteView, 2> first_batch{b::view_of("aaaa"), b::view_of("bbbb")};
+    transaction.add_batch(first_batch);
+
+    // Oversize record at index > 0 must leave prior buffered records intact and writer healthy.
+    b::Bytes oversize(j::detail::payload_limit - 31, 0xAB);
+    std::array<b::ByteView, 2> bad_batch{b::view_of("ignored"), b::ByteView(oversize)};
+    EXPECT_EQ(gyldan::testing::reason_of(&j::TooLarge::which,
+                                         [&] { transaction.add_batch(bad_batch); }),
+              j::Oversize::record);
+    EXPECT_EQ(writer.health(), j::WriterHealth::healthy);
+
+    // Exact buffer boundary flush followed by a post-flush tail record whose backing buffer is mutated.
+    std::string boundary = "cccc";
+    std::string tail_record = "dddd";
+    std::array<b::ByteView, 2> crossing{b::view_of(boundary), b::view_of(tail_record)};
+    transaction.add_batch(crossing);
+    std::fill(boundary.begin(), boundary.end(), 'Z');
+    std::fill(tail_record.begin(), tail_record.end(), 'Z');
+
+    transaction.commit(b::view_of("ok"));
+    std::vector<j::CommittedTransaction> committed;
+    EXPECT_EQ(this->reader()
+                  .for_each_committed([&](auto entry) { committed.push_back(std::move(entry)); })
+                  .end,
+              j::JournalEnd::clean);
+    ASSERT_EQ(committed.size(), 1U);
+    EXPECT_EQ(committed.front().records,
+              (std::vector<b::Bytes>{bytes("aaaa"), bytes("bbbb"), bytes("cccc"), bytes("dddd")}));
+}
+
+TEST_F(MemoryJournal, AddBatchFlushLengthFaultStopsWriterAndPreservesPriorCommit) {
+    this->create();
+    auto writer = this->writer({Count::bytes(16)});
+    const auto kept = writer.begin(tx(1)).commit(b::view_of("seed"));
+    auto file = this->folder.open(this->filename);
+    auto transaction = writer.begin(tx(2));
+    std::array<b::ByteView, 1> buffered{b::view_of("1234")};
+    transaction.add_batch(buffered);
+    file.faults().fail_on(f::IoFault::length, f::FailureOrdinal::at(1),
+                          std::make_error_code(std::errc::io_error));
+    std::array<b::ByteView, 1> trigger_flush{b::view_of("56789012")};
+    EXPECT_THROW(transaction.add_batch(trigger_flush), f::IoError);
+    EXPECT_EQ(writer.health(), j::WriterHealth::stopped);
+    file.heal();
+    auto resumed = this->writer();
+    resumed.prepare();
+    EXPECT_EQ(resumed.position(), kept);
+}
+
+TEST_F(MemoryJournal, AddBatchFlushSecondAppendFaultStopsWriterAndPreservesPriorCommit) {
+    this->create();
+    auto writer = this->writer({Count::bytes(16)});
+    const auto kept = writer.begin(tx(1)).commit(b::view_of("seed"));
+    auto file = this->folder.open(this->filename);
+    auto transaction = writer.begin(tx(2));
+    file.faults().fail_on(f::IoFault::append, f::FailureOrdinal::at(2),
+                          std::make_error_code(std::errc::no_space_on_device));
+    std::array<b::ByteView, 2> multi_frame{
+        b::view_of("frame-one-payload-123456"),
+        b::view_of("frame-two-payload-123456"),
+    };
+    EXPECT_THROW(transaction.add_batch(multi_frame), f::IoError);
+    EXPECT_EQ(writer.health(), j::WriterHealth::stopped);
+    file.heal();
+    auto resumed = this->writer();
+    resumed.prepare();
+    EXPECT_EQ(resumed.position(), kept);
+    std::vector<j::CommittedTransaction> committed;
+    EXPECT_EQ(this->reader()
+                  .for_each_committed([&](auto entry) { committed.push_back(std::move(entry)); })
+                  .end,
+              j::JournalEnd::clean);
+    ASSERT_EQ(committed.size(), 1U);
+    EXPECT_EQ(committed.front().end, kept);
+}

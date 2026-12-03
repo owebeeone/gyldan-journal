@@ -1,4 +1,5 @@
 #pragma once
+#include <span>
 #include <gyldan/journal/types.h>
 
 namespace gyldan::journal {
@@ -100,11 +101,8 @@ inline base::Bytes chunk_prefix(TransactionId id, ChunkIndex index, ChunkKind ki
     bytes[20] = static_cast<std::uint8_t>(kind);
     return bytes;
 }
-} // namespace detail
-
-inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
-                                  const std::vector<base::Bytes> &records) {
-    using namespace detail;
+template <class Range>
+inline base::Bytes encode_record_range(TransactionId id, ChunkIndex index, const Range &records) {
     std::size_t size = chunk_header + 4;
     for (const auto &record : records) {
         if (size > payload_limit - 4 || record.size() > payload_limit - size - 4) {
@@ -125,6 +123,17 @@ inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
         at += record.size();
     }
     return bytes;
+}
+} // namespace detail
+
+inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
+                                  const std::vector<base::Bytes> &records) {
+    return detail::encode_record_range(id, index, records);
+}
+
+inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
+                                  std::span<const base::ByteView> records) {
+    return detail::encode_record_range(id, index, records);
 }
 
 inline base::Bytes encode_commit(TransactionId id, ChunkIndex index, ChunkCount count,
