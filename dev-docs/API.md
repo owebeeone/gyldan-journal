@@ -165,12 +165,16 @@ aborted, unfinished or unknown from its observed span, with latest reuse winning
 Records and commit bodies are opaque owning bytes. An empty record remains an
 entry; no-record transactions and empty commit bodies are valid.
 
-Readers support up to 4,096 simultaneous pending assemblies. The total pending
-record charge across them is capped at 256 MiB, counting every record's payload
-and a flat 64-byte charge per record, including empty ones. Writers enforce the
-same limits across open transactions, including buffered records. Commit or
-rollback releases the transaction's charge. The limits apply to pending state
-and do not cap the size of a journal or its committed history.
+`PendingLimits` defaults to 1,000,000 simultaneous pending transactions and
+2 GiB of total pending record charge. The record charge includes each pending
+record's payload and 64 bytes per record, including empty ones. Set
+`PendingLimits::transactions` and `PendingLimits::record_bytes` to configure
+the two bounds. Pass the limits to `JournalReader::open(file, limits)` or
+`JournalReader::open_from(file, position, limits)` and set the writer's
+`WriterOptions::pending_limits` to use the same bounds across readers and
+writers. The writer counts open transactions and includes buffered records.
+Commit or rollback releases the transaction's charge. The limits apply to
+pending state independently of the size of committed journal history.
 
 `JournalLimit::fault()` reports `pending_transactions` or `pending_records`.
 A writer's limit refusal during begin or add leaves previously accepted records

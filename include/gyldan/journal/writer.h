@@ -124,7 +124,8 @@ template <class Traits> struct WriterState {
             const auto limit = base::ByteOffset::at(raw(file.length()));
             const auto result = scan(
                 file, headers, checkpoints, limit, checkpoint.position, outcomes,
-                [](const CommittedTransaction &) {}, ScanMode::discard_payloads);
+                [](const CommittedTransaction &) {}, options.pending_limits,
+                ScanMode::discard_payloads);
             if (result.ended.end == JournalEnd::damaged) {
                 throw JournalDamaged(result.ended.found, result.ended.good_end);
             }
@@ -212,7 +213,8 @@ template <class Traits> struct WriterState {
             throw TooLarge(Oversize::record);
         }
         const auto charge = record.size() + pending_record_overhead;
-        const auto next_charge = charge_pending_records(pending_record_charge, charge);
+        const auto next_charge =
+            charge_pending_records(pending_record_charge, charge, options.pending_limits);
         base::Bytes owned(record.begin(), record.end());
         if (state.buffered > payload_limit - 4 - record.size()) {
             flush(id, state);
@@ -241,8 +243,8 @@ template <class Traits> struct WriterState {
             if (record.size() > payload_limit - 32) {
                 throw TooLarge(Oversize::record);
             }
-            next_charge =
-                charge_pending_records(next_charge, record.size() + pending_record_overhead);
+            next_charge = charge_pending_records(
+                next_charge, record.size() + pending_record_overhead, options.pending_limits);
             const auto framed = 4 + record.size();
             if (framed > payload_limit - added) {
                 overflow = true;
@@ -623,7 +625,7 @@ template <class Traits> class JournalWriter {
                     throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
                 }
             },
-            detail::ScanMode::discard_payloads);
+            options.pending_limits, detail::ScanMode::discard_payloads);
         if (scanned.ended.end == JournalEnd::damaged) {
             throw JournalDamaged(scanned.ended.found, scanned.ended.good_end);
         }
@@ -765,7 +767,7 @@ template <class Traits> class JournalWriter {
         if (current.pending.contains(id)) {
             throw JournalStateError(Misuse::transaction_already_open);
         }
-        detail::check_pending_transactions(current.pending.size());
+        detail::check_pending_transactions(current.pending.size(), current.options.pending_limits);
         current.prepare();
         current.pending.emplace(id, detail::Pending{});
         return {state_, id};

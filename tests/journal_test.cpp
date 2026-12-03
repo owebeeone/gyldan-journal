@@ -1015,46 +1015,73 @@ TEST_F(MemoryJournal, SavedResumeFollowsFirstStillPendingFrameAcrossCommitAndRol
 
 TEST_F(MemoryJournal, PendingTransactionLimitReleasesCapacityOnCommitAndRollback) {
     this->create();
-    auto writer = this->writer({Count::bytes(1)});
+    constexpr j::PendingLimits limits{.transactions = 3};
+    auto writer = this->writer({Count::bytes(1), limits});
     std::vector<decltype(writer.begin(tx(0)))> active;
-    for (std::uint64_t id = 0; id < j::detail::pending_transaction_limit; ++id) {
+    for (std::uint64_t id = 0; id < limits.transactions; ++id) {
         active.push_back(writer.begin(tx(id)));
         active.back().add({});
     }
-    const auto spare = tx(j::detail::pending_transaction_limit);
+    const auto spare = tx(limits.transactions);
     EXPECT_EQ(gyldan::testing::reason_of(&j::JournalLimit::fault, [&] { writer.begin(spare); }),
               j::LimitFault::pending_transactions);
     active.back().rollback();
     writer.begin(spare).commit();
     writer.begin(spare).rollback();
-    const auto commits = this->read_all();
-    ASSERT_EQ(commits.size(), 1U);
-    EXPECT_EQ(commits[0].id, spare);
+
+    const auto file = this->folder.open(this->filename, {f::FileAccess::read_only});
+    auto reader = j::JournalReader<File>::open(file, limits);
+    std::vector<j::TransactionId> commits;
+    const auto ended =
+        reader.for_each_committed([&](const auto &entry) { commits.push_back(entry.id); });
+    EXPECT_EQ(ended.end, j::JournalEnd::clean);
+    EXPECT_EQ(commits, (std::vector{spare}));
+
+    auto restricted = j::JournalReader<File>::open(file, {.transactions = limits.transactions - 1});
+    EXPECT_EQ(gyldan::testing::reason_of(&j::JournalLimit::fault,
+                                         [&] {
+                                             restricted.for_each_committed(
+                                                 [](const auto &) {}, j::OutcomeRetention::discard);
+                                         }),
+              j::LimitFault::pending_transactions);
 }
 
 TEST_F(MemoryJournal, PendingRecordLimitRefusesBatchBeforeAnyNewAppend) {
     this->create();
-    auto writer = this->writer({Count::bytes(1)});
+    constexpr j::PendingLimits limits{.record_bytes = 2 * (j::detail::pending_record_overhead + 1)};
+    auto writer = this->writer({Count::bytes(1), limits});
     auto first = writer.begin(tx(1));
-    first.add(b::view_of("first"));
+    first.add(b::view_of("a"));
     auto second = writer.begin(tx(2));
-    constexpr std::size_t charge_per_record = 1U << 20;
-    const b::Bytes record(charge_per_record - j::detail::pending_record_overhead, 0);
-    const auto records = j::detail::pending_record_limit / charge_per_record;
-    const std::vector<b::ByteView> batch(records, record);
+    const std::array batch{b::view_of("b"), b::view_of("c")};
     auto file = this->folder.open(this->filename);
     const auto before = file.length();
     EXPECT_EQ(gyldan::testing::reason_of(&j::JournalLimit::fault, [&] { second.add_batch(batch); }),
               j::LimitFault::pending_records);
     EXPECT_EQ(file.length(), before);
     EXPECT_EQ(writer.health(), j::WriterHealth::healthy);
-    second.add(b::view_of("second"));
+    second.add(b::view_of("b"));
     second.commit();
     first.commit();
     const auto commits = this->read_all();
     ASSERT_EQ(commits.size(), 2U);
-    EXPECT_EQ(commits[0].records, (std::vector<b::Bytes>{bytes("second")}));
-    EXPECT_EQ(commits[1].records, (std::vector<b::Bytes>{bytes("first")}));
+    EXPECT_EQ(commits[0].records, (std::vector<b::Bytes>{bytes("b")}));
+    EXPECT_EQ(commits[1].records, (std::vector<b::Bytes>{bytes("a")}));
+
+    constexpr j::PendingLimits restricted{.record_bytes = limits.record_bytes - 1};
+    auto from_start =
+        j::JournalReader<File>::open_from(file, this->reader().beginning_position(), restricted);
+    EXPECT_EQ(gyldan::testing::reason_of(
+                  &j::JournalLimit::fault,
+                  [&] { from_start.for_each_committed_prefix([](const auto &) {}); }),
+              j::LimitFault::pending_records);
+    EXPECT_EQ(
+        gyldan::testing::reason_of(
+            &j::JournalLimit::fault,
+            [&] {
+                j::JournalReader<File>::open(file, restricted).recovery_input([](const auto &) {});
+            }),
+        j::LimitFault::pending_records);
 }
 
 TEST_F(MemoryJournal, AppendDuringCommitReportsUnknownWithoutCleanup) {
