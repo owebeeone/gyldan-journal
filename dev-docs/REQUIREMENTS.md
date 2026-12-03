@@ -332,6 +332,10 @@ what a record means.
   open in the same writer; a begin, add or commit on a writer that has
   stopped; any call in a child of `fork` on a writer opened before the fork
   (JRN-90).
+- **JRN-72.** Reading, writing and recovery bound the number of pending
+  transactions and the aggregate charge for their pending records. The writer
+  admits only transactions within the reader's limits. Finishing a transaction
+  releases its charge. A named resource refusal does not authorize a repair.
 
 ### After a fork
 
@@ -484,7 +488,7 @@ All on a file in memory, and a selection again on disk.
   first journal file still has no previous file: its parent handle does not
   fill JRN-11's file-chain field. No record payload is read to discover this
   ancestry (JRN-5, JRN-11).
-- Round trip: transactions of every size, interleaved, read back exactly,
+- Round trip: transactions within the pending limits, interleaved, read back exactly,
   each with its commit's body. Among them a transaction with no records, a
   commit with an empty body and a record of no bytes (JRN-25).
 - A power loss at every byte of a multi-frame commit, both syncs and the

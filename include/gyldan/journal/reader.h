@@ -75,7 +75,7 @@ struct Assembly {
     std::uint32_t count = 0;
     bool prior = false;
     base::ByteOffset first = base::ByteOffset::zero();
-    FrameNumber frame = FrameNumber::of(0);
+    std::size_t record_charge = 0;
     std::vector<base::Bytes> records;
 };
 
@@ -86,7 +86,7 @@ struct ScanResult {
     std::optional<TransactionId> last_id;
     std::map<TransactionId, ChunkIndex> unfinished{};
 };
-enum class ScanMode { retain_records, discard_records };
+enum class ScanMode { retain_payloads, discard_payloads };
 
 struct DiscardOutcomes {
     void insert_or_assign(TransactionId, Outcome) {}
@@ -94,7 +94,7 @@ struct DiscardOutcomes {
     void erase(TransactionId) {}
 };
 
-inline bool matches_commit(const Chunk &chunk, const Assembly &assembly) {
+inline bool matches_commit(const ChunkView &chunk, const Assembly &assembly) {
     return raw(chunk.index) == assembly.next && raw(chunk.records_chunks) == assembly.count;
 }
 
@@ -116,13 +116,19 @@ bool justified_commit_follows(const File &file, base::ByteOffset bad, base::Byte
             at = at + base::ByteCount::bytes(8);
             continue;
         }
-        auto chunk = decode_chunk(frame.payload);
+        auto chunk = decode_chunk_view(frame.payload);
         if (!chunk) {
             return true;
         } // Intrinsically malformed, checksummed data is not a torn write.
         auto found = possible.find(chunk->transaction);
         if (found == possible.end() && raw(chunk->index) == 0) {
-            found = possible.emplace(chunk->transaction, Assembly{}).first;
+            if (chunk->kind == ChunkKind::commit && raw(chunk->records_chunks) == 0) {
+                return true;
+            }
+            if (chunk->kind == ChunkKind::records) {
+                check_pending_transactions(possible.size());
+                found = possible.emplace(chunk->transaction, Assembly{}).first;
+            }
         }
         if (found != possible.end()) {
             auto &state = found->second;
@@ -151,7 +157,7 @@ bool justified_commit_follows(const File &file, base::ByteOffset bad, base::Byte
 template <files::File File, class Outcomes, class Visit>
 ScanResult scan(const File &file, const Headers &headers, const Checkpoints &checkpoints,
                 base::ByteOffset limit, const std::optional<JournalPosition> &kept,
-                Outcomes &outcomes, Visit &&visit, ScanMode mode = ScanMode::retain_records) {
+                Outcomes &outcomes, Visit &&visit, ScanMode mode = ScanMode::retain_payloads) {
     auto at = kept ? PositionAccess::resume(*kept) : headers.data;
     auto expected = kept ? PositionAccess::resume_frame(*kept) : headers.journal.first_frame;
     const auto cutoff = kept ? PositionAccess::end(*kept) : headers.data;
@@ -164,16 +170,22 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
         return result;
     }
     std::map<TransactionId, Assembly> active;
-    auto position = [&](base::ByteOffset end, FrameNumber next, base::ByteOffset commit) {
-        auto resume = end;
-        auto resume_frame = next;
-        for (const auto &[id, state] : active) {
-            static_cast<void>(id);
-            if (!state.prior && state.first < resume) {
-                resume = state.first;
-                resume_frame = state.frame;
-            }
+    // The earliest surviving first frame defines the saved resume point.
+    std::map<base::ByteOffset, FrameNumber> active_starts;
+    std::size_t pending_record_charge = 0;
+    auto finish = [&](auto entry) {
+        const auto &state = entry->second;
+        pending_record_charge -= state.record_charge;
+        if (!state.prior) {
+            active_starts.erase(state.first);
         }
+        active.erase(entry);
+    };
+    auto position = [&](base::ByteOffset end, FrameNumber next, base::ByteOffset commit) {
+        if (active_starts.empty()) {
+            return PositionAccess::make(headers.common.file, end, next, end, next, commit);
+        }
+        const auto &[resume, resume_frame] = *active_starts.begin();
         return PositionAccess::make(headers.common.file, end, next, resume, resume_frame, commit);
     };
     auto stop = [&](Found found, JournalEnd end = JournalEnd::damaged) {
@@ -195,7 +207,7 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
             raw(expected) == std::numeric_limits<std::uint64_t>::max()) {
             return stop(Found::frame_out_of_sequence);
         }
-        auto chunk = decode_chunk(frame.payload);
+        const auto chunk = decode_chunk_view(frame.payload);
         if (!chunk) {
             return stop(Found::not_a_chunk);
         }
@@ -203,13 +215,18 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
         if (found == active.end()) {
             Assembly state;
             state.first = at;
-            state.frame = expected;
             if (raw(chunk->index) != 0) {
                 if (frame.next > cutoff) {
                     return stop(Found::chunk_out_of_place);
                 }
                 state.prior = true;
                 state.next = raw(chunk->index);
+            }
+            if (chunk->kind == ChunkKind::records) {
+                check_pending_transactions(active.size());
+                if (!state.prior) {
+                    active_starts.emplace(at, expected);
+                }
             }
             found = active.emplace(chunk->transaction, std::move(state)).first;
         }
@@ -225,18 +242,19 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                 state.count == std::numeric_limits<std::uint32_t>::max()) {
                 return stop(Found::chunk_out_of_place);
             }
-            ++state.next;
-            ++state.count;
-            if (!state.prior && mode == ScanMode::retain_records) {
-                for (auto &record : chunk->records) {
-                    state.records.push_back(std::move(record));
-                }
-            }
             if (!state.prior) {
+                const auto added = chunk->pending_record_charge();
+                pending_record_charge = charge_pending_records(pending_record_charge, added);
+                state.record_charge += added;
+                if (mode == ScanMode::retain_payloads) {
+                    chunk->append_records(state.records);
+                }
                 outcomes.insert_or_assign(chunk->transaction, Outcome::unfinished);
             }
+            ++state.next;
+            ++state.count;
         } else if (chunk->kind == ChunkKind::abort) {
-            active.erase(found);
+            finish(found);
             if (frame.next > cutoff) {
                 outcomes.insert_or_assign(chunk->transaction, Outcome::aborted);
             } else {
@@ -247,14 +265,18 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                 return stop(Found::commit_mismatch);
             }
             auto records = std::move(state.records);
-            active.erase(found);
+            finish(found);
             if (frame.next > cutoff) {
                 const auto end = position(frame.next, next(expected), at);
                 outcomes.insert_or_assign(chunk->transaction, Outcome::committed);
                 result.last_commit = end;
                 result.last_id = chunk->transaction;
+                base::Bytes body;
+                if (mode == ScanMode::retain_payloads) {
+                    body.assign(chunk->body.begin(), chunk->body.end());
+                }
                 std::invoke(visit, CommittedTransaction{chunk->transaction, std::move(records),
-                                                        std::move(chunk->commit_body), end});
+                                                        std::move(body), end});
             } else {
                 outcomes.erase(chunk->transaction);
             }
@@ -395,7 +417,7 @@ template <files::File File> class JournalReader {
                     first_end = transaction.end;
                 }
             },
-            detail::ScanMode::discard_records);
+            detail::ScanMode::discard_payloads);
         if (result.ended.end != JournalEnd::clean) {
             throw JournalDamaged(result.ended.found, result.ended.good_end);
         }

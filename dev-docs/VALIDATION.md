@@ -104,8 +104,8 @@ limit. It is independent of total history and an old transaction's age.
 Explicit prepare(), or the first begin(), performs the separate resume-window
 scan when necessary. The test observes that scan's additional bytes rather
 than hiding them inside opening. Preparation discards record bodies and old
-outcome entries, retaining active statistics. No hidden transaction-size cap
-or persistent index is introduced. Reader replay is deferred to iteration.
+outcome entries, retaining active statistics. The public API documents the
+pending-state limits. Reader replay is deferred to iteration.
 The no-frame beyond comparison requests only the 168-byte current root header.
 
 Bounded opening is not a full historical integrity audit. Frame validation

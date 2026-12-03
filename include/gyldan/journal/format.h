@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <gyldan/journal/types.h>
 
 namespace gyldan::journal {
@@ -147,20 +148,46 @@ inline base::Bytes encode_abort(TransactionId id, ChunkIndex index) {
     return detail::chunk_prefix(id, index, ChunkKind::abort, detail::chunk_header);
 }
 
-inline std::optional<Chunk> decode_chunk(base::ByteView bytes) {
-    using namespace detail;
+namespace detail {
+struct ChunkView {
+    TransactionId transaction;
+    ChunkIndex index;
+    ChunkKind kind;
+    ChunkCount records_chunks = ChunkCount::of(0);
+    std::size_t record_count = 0;
+    base::ByteView body{};
+
+    std::size_t pending_record_charge() const {
+        return body.size() + (pending_record_overhead - 4) * record_count;
+    }
+
+    // Only called on a records body that decode_chunk_view validated.
+    void append_records(std::vector<base::Bytes> &records) const {
+        const auto required = records.size() + record_count;
+        if (required > records.capacity()) {
+            records.reserve(std::max(required, records.capacity() * 2));
+        }
+        std::size_t at = 0;
+        for (std::size_t n = 0; n < record_count; ++n) {
+            const auto size = static_cast<std::size_t>(get(body, at, 4));
+            at += 4;
+            const auto bytes = body.subspan(at, size);
+            records.emplace_back(bytes.begin(), bytes.end());
+            at += size;
+        }
+    }
+};
+
+inline std::optional<ChunkView> decode_chunk_view(base::ByteView bytes) {
     if (bytes.size() < chunk_header || bytes.size() > payload_limit ||
         !zeroes(bytes.subspan(21, 3)) || bytes[20] < 1 || bytes[20] > 3) {
         return {};
     }
-    Chunk chunk{TransactionId::from_uuid(uuid_at(bytes, 0)),
-                ChunkIndex::of(static_cast<std::uint32_t>(get(bytes, 16, 4))),
-                static_cast<ChunkKind>(bytes[20]),
-                {},
-                ChunkCount::of(0),
-                {}};
+    ChunkView chunk{TransactionId::from_uuid(uuid_at(bytes, 0)),
+                    ChunkIndex::of(static_cast<std::uint32_t>(get(bytes, 16, 4))),
+                    static_cast<ChunkKind>(bytes[20])};
     if (chunk.kind == ChunkKind::abort) {
-        return bytes.size() == chunk_header ? std::optional(std::move(chunk)) : std::nullopt;
+        return bytes.size() == chunk_header ? std::optional(chunk) : std::nullopt;
     }
     if (bytes.size() < 28) {
         return {};
@@ -170,10 +197,10 @@ inline std::optional<Chunk> decode_chunk(base::ByteView bytes) {
             return {};
         }
         chunk.records_chunks = ChunkCount::of(static_cast<std::uint32_t>(get(bytes, 24, 4)));
-        chunk.commit_body.assign(bytes.begin() + 32, bytes.end());
+        chunk.body = bytes.subspan(32);
         return chunk;
     }
-    const auto count = get(bytes, 24, 4);
+    const auto count = static_cast<std::size_t>(get(bytes, 24, 4));
     if (count > (bytes.size() - 28) / 4) {
         return {};
     }
@@ -187,11 +214,26 @@ inline std::optional<Chunk> decode_chunk(base::ByteView bytes) {
         if (size > bytes.size() - at) {
             return {};
         }
-        chunk.records.emplace_back(bytes.begin() + static_cast<std::ptrdiff_t>(at),
-                                   bytes.begin() + static_cast<std::ptrdiff_t>(at + size));
         at += size;
     }
-    return at == bytes.size() ? std::optional(std::move(chunk)) : std::nullopt;
+    chunk.record_count = count;
+    chunk.body = bytes.subspan(28);
+    return at == bytes.size() ? std::optional(chunk) : std::nullopt;
+}
+} // namespace detail
+
+inline std::optional<Chunk> decode_chunk(base::ByteView bytes) {
+    const auto view = detail::decode_chunk_view(bytes);
+    if (!view) {
+        return {};
+    }
+    Chunk chunk{view->transaction, view->index, view->kind, {}, view->records_chunks, {}};
+    if (chunk.kind == ChunkKind::records) {
+        view->append_records(chunk.records);
+    } else if (chunk.kind == ChunkKind::commit) {
+        chunk.commit_body.assign(view->body.begin(), view->body.end());
+    }
+    return chunk;
 }
 
 inline base::Bytes encode_frame(FrameNumber number, base::ByteView payload) {

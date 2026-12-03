@@ -986,6 +986,77 @@ class MemoryJournal : public JournalContract<MemoryWorld> {
     }
 };
 
+TEST_F(MemoryJournal, SavedResumeFollowsFirstStillPendingFrameAcrossCommitAndRollback) {
+    this->create();
+    auto writer = this->writer({Count::bytes(1)});
+    auto early = writer.begin(tx(30));
+    early.add(b::view_of("early"));
+    auto middle = writer.begin(tx(20));
+    middle.add(b::view_of("middle"));
+    auto late = writer.begin(tx(10));
+    late.add(b::view_of("late"));
+    const auto first = writer.begin(tx(40)).commit();
+    const auto second = early.commit();
+    middle.rollback();
+    const auto third = writer.begin(tx(50)).commit();
+    const auto fourth = late.commit();
+
+    auto read = j::JournalReader<File>::open_from(this->folder.open(this->filename), first);
+    std::vector<j::CommittedTransaction> suffix;
+    EXPECT_EQ(read.for_each_committed([&](auto entry) { suffix.push_back(std::move(entry)); }).end,
+              j::JournalEnd::clean);
+    ASSERT_EQ(suffix.size(), 3U);
+    EXPECT_EQ(suffix[0].end, second);
+    EXPECT_EQ(suffix[1].end, third);
+    EXPECT_EQ(suffix[2].end, fourth);
+    EXPECT_EQ(suffix[2].records, (std::vector<b::Bytes>{bytes("late")}));
+    EXPECT_EQ(read.outcome_of(tx(20)), j::Outcome::aborted);
+}
+
+TEST_F(MemoryJournal, PendingTransactionLimitReleasesCapacityOnCommitAndRollback) {
+    this->create();
+    auto writer = this->writer({Count::bytes(1)});
+    std::vector<decltype(writer.begin(tx(0)))> active;
+    for (std::uint64_t id = 0; id < j::detail::pending_transaction_limit; ++id) {
+        active.push_back(writer.begin(tx(id)));
+        active.back().add({});
+    }
+    const auto spare = tx(j::detail::pending_transaction_limit);
+    EXPECT_EQ(gyldan::testing::reason_of(&j::JournalLimit::fault, [&] { writer.begin(spare); }),
+              j::LimitFault::pending_transactions);
+    active.back().rollback();
+    writer.begin(spare).commit();
+    writer.begin(spare).rollback();
+    const auto commits = this->read_all();
+    ASSERT_EQ(commits.size(), 1U);
+    EXPECT_EQ(commits[0].id, spare);
+}
+
+TEST_F(MemoryJournal, PendingRecordLimitRefusesBatchBeforeAnyNewAppend) {
+    this->create();
+    auto writer = this->writer({Count::bytes(1)});
+    auto first = writer.begin(tx(1));
+    first.add(b::view_of("first"));
+    auto second = writer.begin(tx(2));
+    constexpr std::size_t charge_per_record = 1U << 20;
+    const b::Bytes record(charge_per_record - j::detail::pending_record_overhead, 0);
+    const auto records = j::detail::pending_record_limit / charge_per_record;
+    const std::vector<b::ByteView> batch(records, record);
+    auto file = this->folder.open(this->filename);
+    const auto before = file.length();
+    EXPECT_EQ(gyldan::testing::reason_of(&j::JournalLimit::fault, [&] { second.add_batch(batch); }),
+              j::LimitFault::pending_records);
+    EXPECT_EQ(file.length(), before);
+    EXPECT_EQ(writer.health(), j::WriterHealth::healthy);
+    second.add(b::view_of("second"));
+    second.commit();
+    first.commit();
+    const auto commits = this->read_all();
+    ASSERT_EQ(commits.size(), 2U);
+    EXPECT_EQ(commits[0].records, (std::vector<b::Bytes>{bytes("second")}));
+    EXPECT_EQ(commits[1].records, (std::vector<b::Bytes>{bytes("first")}));
+}
+
 TEST_F(MemoryJournal, AppendDuringCommitReportsUnknownWithoutCleanup) {
     fail_commit(j::CommitStage::append);
 }

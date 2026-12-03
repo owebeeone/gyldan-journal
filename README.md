@@ -17,8 +17,9 @@ It has no OS calls, model dependency, crypto hash, rotation or compaction.
 Opening performs bounded metadata/anchor checks. `writer.prepare()` explicitly
 inspects and recovers the potentially long resume window; the first `begin()`
 also performs it when necessary. Prepare before using a recovered durable mark
-to decide shared state. Actual iteration/recovery work is separate from opening;
-there is no hidden transaction-size cap or persistent historical index.
+to decide shared state. Iteration and recovery enforce the [pending transaction
+and record limits](dev-docs/API.md#transactions-and-results). They are separate
+from opening and do not require a persistent historical index.
 
 The caller holds the unit's exclusive Files lock and supplies a process source
 and a fresh-file reopener. They outlive the writer and all transaction handles.

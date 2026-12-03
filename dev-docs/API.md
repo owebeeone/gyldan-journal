@@ -46,9 +46,8 @@ commit identity. They do not assert that a suffix has been inspected.
 
 Before any new append, prepare() validates the resume-to-snapshot-end window.
 This separate operation can take time proportional to that window, including
-an old interleaved transaction. It discards record bodies and historical outcome
-entries while checking; it retains active assembly statistics. It imposes no
-transaction-size cap and adds no historical index. It restores a checkpoint
+an old interleaved transaction. It checks the pending limits using chunk metadata
+while discarding record bodies and historical outcome entries. It restores a checkpoint
 after validating the data it will protect, rewriting verified frames beyond
 the protected end and syncing those writes. A safe torn cut is synced before
 appending. Damage or an ambiguous checkpoint refuses unchanged.
@@ -135,9 +134,9 @@ never a frame or slot; it is not a validity audit of any suffix.
 
 `for_each_committed(visitor, OutcomeRetention::discard)` performs the same full
 window/protected-tail validation without retaining a historical outcome index.
-The default retains outcomes for `outcome_of`. Record/active-transaction assembly
-still has its ordinary memory costs; this option does not impose a transaction
-size limit or promise constant memory for arbitrary interleaved input.
+The default retains outcomes for `outcome_of`. Both modes enforce the same
+pending limits. Completed transactions release their pending charge, and
+the optional historical outcome index grows separately with the observed IDs.
 
 `for_each_committed_prefix(visitor)` is explicitly historical dependency evidence.
 It validates frame/chunk checksums, sequencing and commit assembly from the same
@@ -165,6 +164,19 @@ set or writer outcome query exists. Reader outcome_of answers committed,
 aborted, unfinished or unknown from its observed span, with latest reuse winning.
 Records and commit bodies are opaque owning bytes. An empty record remains an
 entry; no-record transactions and empty commit bodies are valid.
+
+Readers support up to 4,096 simultaneous pending assemblies. The total pending
+record charge across them is capped at 256 MiB, counting every record's payload
+and a flat 64-byte charge per record, including empty ones. Writers enforce the
+same limits across open transactions, including buffered records. Commit or
+rollback releases the transaction's charge. The limits apply to pending state
+and do not cap the size of a journal or its committed history.
+
+`JournalLimit::fault()` reports `pending_transactions` or `pending_records`.
+A writer's limit refusal during begin or add leaves previously accepted records
+unchanged. A scan encountering a limit refuses at that point. Recovery and
+upgrade propagate the refusal without authorizing any source repair or cut.
+The limits apply to existing files without changing the wire format.
 
 `JournalTransaction::add_batch(span<const base::ByteView>)` admits one logical
 call's records together. It checks every size and prepares owned records, frame

@@ -43,6 +43,7 @@ struct Pending {
     std::uint32_t count = 0;
     std::vector<base::Bytes> buffer;
     std::size_t buffered = 28;
+    std::size_t record_charge = 0;
     std::optional<base::ByteOffset> first;
     FrameNumber first_frame = FrameNumber::of(0);
 };
@@ -63,6 +64,7 @@ template <class Traits> struct WriterState {
     WriterHealth health = WriterHealth::healthy;
     bool prepared;
     std::map<TransactionId, Pending> pending;
+    std::size_t pending_record_charge = 0;
     std::optional<TransactionId> staging_failed;
 
     WriterState(File source, const typename Traits::lock &lock,
@@ -122,7 +124,7 @@ template <class Traits> struct WriterState {
             const auto limit = base::ByteOffset::at(raw(file.length()));
             const auto result = scan(
                 file, headers, checkpoints, limit, checkpoint.position, outcomes,
-                [](const CommittedTransaction &) {}, ScanMode::discard_records);
+                [](const CommittedTransaction &) {}, ScanMode::discard_payloads);
             if (result.ended.end == JournalEnd::damaged) {
                 throw JournalDamaged(result.ended.found, result.ended.good_end);
             }
@@ -209,12 +211,16 @@ template <class Traits> struct WriterState {
         if (record.size() > payload_limit - 32) {
             throw TooLarge(Oversize::record);
         }
+        const auto charge = record.size() + pending_record_overhead;
+        const auto next_charge = charge_pending_records(pending_record_charge, charge);
         base::Bytes owned(record.begin(), record.end());
         if (state.buffered > payload_limit - 4 - record.size()) {
             flush(id, state);
         }
         state.buffer.push_back(std::move(owned));
         state.buffered += 4 + record.size();
+        state.record_charge += charge;
+        pending_record_charge = next_charge;
         if (state.buffered - 28 >= raw(options.buffer)) {
             flush(id, state);
         }
@@ -230,10 +236,13 @@ template <class Traits> struct WriterState {
         // attempt's previously accepted records exactly as they were.
         std::size_t added = 0;
         bool overflow = false;
+        auto next_charge = pending_record_charge;
         for (const auto record : records) {
             if (record.size() > payload_limit - 32) {
                 throw TooLarge(Oversize::record);
             }
+            next_charge =
+                charge_pending_records(next_charge, record.size() + pending_record_overhead);
             const auto framed = 4 + record.size();
             if (framed > payload_limit - added) {
                 overflow = true;
@@ -260,6 +269,8 @@ template <class Traits> struct WriterState {
                 state.buffer.push_back(std::move(owned));
             }
             state.buffered += added;
+            state.record_charge += next_charge - pending_record_charge;
+            pending_record_charge = next_charge;
             return;
         }
         auto index = state.index;
@@ -334,6 +345,8 @@ template <class Traits> struct WriterState {
         state.count = count;
         state.buffer = std::move(tail);
         state.buffered = buffered;
+        state.record_charge += next_charge - pending_record_charge;
+        pending_record_charge = next_charge;
         state.first = first;
         state.first_frame = first_frame;
         next_frame = frame;
@@ -405,6 +418,7 @@ template <class Traits> struct WriterState {
             }
             throw CommitOutcomeUnknown(primary, stage, cleanup, error);
         }
+        pending_record_charge -= state.record_charge;
         pending.erase(id);
         next_frame = following;
         checkpoint = next_checkpoint;
@@ -421,6 +435,7 @@ template <class Traits> struct WriterState {
         if (health == WriterHealth::healthy && found->second.first) {
             append_stream(encode_abort(id, ChunkIndex::of(found->second.index)));
         }
+        pending_record_charge -= found->second.record_charge;
         pending.erase(found);
     }
 };
@@ -608,7 +623,7 @@ template <class Traits> class JournalWriter {
                     throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
                 }
             },
-            detail::ScanMode::discard_records);
+            detail::ScanMode::discard_payloads);
         if (scanned.ended.end == JournalEnd::damaged) {
             throw JournalDamaged(scanned.ended.found, scanned.ended.good_end);
         }
@@ -750,6 +765,7 @@ template <class Traits> class JournalWriter {
         if (current.pending.contains(id)) {
             throw JournalStateError(Misuse::transaction_already_open);
         }
+        detail::check_pending_transactions(current.pending.size());
         current.prepare();
         current.pending.emplace(id, detail::Pending{});
         return {state_, id};

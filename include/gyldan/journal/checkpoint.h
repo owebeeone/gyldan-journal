@@ -171,7 +171,7 @@ validate_checkpoint_references(const File &file, const Headers &headers,
         next(*frame.number) != PositionAccess::next(p)) {
         throw JournalDamaged(frame.number ? Found::frame_out_of_sequence : frame.found, p);
     }
-    const auto chunk = decode_chunk(frame.payload);
+    const auto chunk = decode_chunk_view(frame.payload);
     if (!chunk || chunk->kind != ChunkKind::commit ||
         chunk->transaction != *checkpoint.transaction) {
         throw JournalDamaged(Found::not_a_chunk, p);

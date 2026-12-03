@@ -5,7 +5,13 @@
 #include <gyldan/catalog/catalog.h>
 
 namespace gyldan::journal {
-enum class LimitFault { frame_numbers, chunk_numbers, slot_sequences };
+enum class LimitFault {
+    frame_numbers,
+    chunk_numbers,
+    slot_sequences,
+    pending_transactions,
+    pending_records
+};
 enum class Misuse {
     transaction_ended,
     transaction_already_open,
@@ -34,7 +40,8 @@ template <class Fault> class Refusal : public std::runtime_error {
     Fault fault_;
 
   public:
-    explicit Refusal(Fault fault) : std::runtime_error("journal refused"), fault_(fault) {}
+    explicit Refusal(Fault fault, const char *message = "journal refused")
+        : std::runtime_error(message), fault_(fault) {}
 
     Fault fault() const noexcept {
         return fault_;
@@ -167,7 +174,26 @@ inline constexpr std::size_t slot_size = 128;
 inline constexpr std::size_t slots_size = slot_size * 2;
 inline constexpr std::size_t position_size = 64;
 inline constexpr std::size_t payload_limit = 64U << 20;
+inline constexpr std::size_t pending_transaction_limit = 4'096;
+inline constexpr std::size_t pending_record_limit = 256U << 20;
+// Charge per-record storage as well as payload, even for an empty record.
+inline constexpr std::size_t pending_record_overhead = 64;
+static_assert(2 * sizeof(base::Bytes) <= pending_record_overhead);
 inline constexpr std::array<std::uint8_t, 4> marker{'g', 'j', 'r', 'n'};
+
+inline void check_pending_transactions(std::size_t current) {
+    if (current >= pending_transaction_limit) {
+        throw JournalLimit(LimitFault::pending_transactions,
+                           "journal pending transaction limit exceeded");
+    }
+}
+
+inline std::size_t charge_pending_records(std::size_t current, std::size_t added) {
+    if (added > pending_record_limit - current) {
+        throw JournalLimit(LimitFault::pending_records, "journal pending record limit exceeded");
+    }
+    return current + added;
+}
 
 template <class N> constexpr auto raw(N value) {
     return base::NumberAccess::raw(value);
