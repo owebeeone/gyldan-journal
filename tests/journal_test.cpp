@@ -888,6 +888,9 @@ TYPED_TEST(JournalContract, TornUnprotectedTailIsPreparedBeforeAnyNewAppend) {
 }
 
 TEST(Format, WholeRecordsChunksAndMalformedLengths) {
+    const auto empty = j::decode_chunk(j::encode_records(tx(7), j::ChunkIndex::of(0), {}));
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->records.empty());
     const auto records = std::vector{bytes("abc"), b::Bytes{}, bytes("z")};
     auto encoded = j::encode_records(tx(7), j::ChunkIndex::of(0), records);
     ASSERT_TRUE(j::decode_chunk(encoded));

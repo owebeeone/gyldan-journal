@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <span>
 #include <type_traits>
 #include <gyldan/journal/reader.h>
@@ -247,7 +248,13 @@ template <class Traits> struct WriterState {
             for (const auto record : records) {
                 incoming.emplace_back(record.begin(), record.end());
             }
-            state.buffer.reserve(state.buffer.size() + incoming.size());
+            const auto required = state.buffer.size() + incoming.size();
+            const auto capacity = state.buffer.capacity();
+            if (required > capacity) {
+                // Grow before moving records so appending this batch cannot allocate.
+                const auto growth = std::min(capacity, state.buffer.max_size() - capacity);
+                state.buffer.reserve(std::max(required, capacity + growth));
+            }
             static_assert(std::is_nothrow_move_constructible_v<base::Bytes>);
             for (auto &owned : incoming) {
                 state.buffer.push_back(std::move(owned));
@@ -277,8 +284,7 @@ template <class Traits> struct WriterState {
             const auto next_count = next_chunk(count);
             const auto following = next(frame);
             auto encoded = encode_frame(
-                frame, encode_records(id, ChunkIndex::of(index),
-                                      std::span<const base::ByteView>(chunk_views)));
+                frame, encode_record_range(id, ChunkIndex::of(index), chunk_views));
             if (!append_at) {
                 try {
                     append_at = base::ByteOffset::at(raw(file.length()));

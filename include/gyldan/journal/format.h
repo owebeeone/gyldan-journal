@@ -1,5 +1,4 @@
 #pragma once
-#include <span>
 #include <gyldan/journal/types.h>
 
 namespace gyldan::journal {
@@ -128,11 +127,6 @@ inline base::Bytes encode_record_range(TransactionId id, ChunkIndex index, const
 
 inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
                                   const std::vector<base::Bytes> &records) {
-    return detail::encode_record_range(id, index, records);
-}
-
-inline base::Bytes encode_records(TransactionId id, ChunkIndex index,
-                                  std::span<const base::ByteView> records) {
     return detail::encode_record_range(id, index, records);
 }
 
