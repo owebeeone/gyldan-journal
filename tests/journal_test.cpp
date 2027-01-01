@@ -644,6 +644,15 @@ TYPED_TEST(JournalContract, BoundedCheckpointRepairReadsOnlyCertifiedBoundaryAnd
         const Reopen reopen{&this->folder, this->filename, fence};
         auto reader = j::JournalReader<File>::open(reopen());
         std::vector<j::TransactionId> visited;
+        auto check = j::JournalReader<File>::open(reopen());
+        static_cast<void>(std::move(check).template recovery_input_from<true>(
+            seed, tx(2), [&](const auto &summary, const auto &records) {
+                EXPECT_EQ(summary.id, tx(3));
+                records([](b::ByteView) {});
+                visited.push_back(summary.id);
+            }));
+        EXPECT_EQ(visited, std::vector{tx(3)});
+        visited.clear();
         auto proof = std::move(reader).recovery_input_from(
             seed, tx(2), [&](const auto &transaction) { visited.push_back(transaction.id); });
         EXPECT_EQ(visited, std::vector{tx(3)});
@@ -808,6 +817,13 @@ TYPED_TEST(JournalContract, ExplicitCleanRecoveryRestoresTornSlotsAndPreservesAl
     file.write_at(headers.layout.body + Count::bytes(j::detail::slot_size), bytes("X"));
     EXPECT_THROW(this->writer(), j::JournalRecoveryRefused);
     std::vector<j::TransactionId> admitted;
+    std::vector<b::Bytes> streamed;
+    static_cast<void>(this->reader().template recovery_input<true>(
+        [&](const auto &summary, const auto &records) {
+            EXPECT_TRUE(summary.has_records);
+            records([&](b::ByteView row) { streamed.emplace_back(row.begin(), row.end()); });
+        }));
+    EXPECT_EQ(streamed, (std::vector<b::Bytes>{bytes("first"), bytes("second")}));
     auto input = this->reader().recovery_input(
         [&](const auto &committed) { admitted.push_back(committed.id); });
     EXPECT_EQ(admitted, (std::vector<j::TransactionId>{tx(1), tx(2)}));

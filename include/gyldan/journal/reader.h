@@ -525,7 +525,7 @@ template <files::File File> class JournalReader {
     // Explicit checkpoint repair admission, separate from ordinary reading or
     // opening to write. The caller validates the COMPLETE logical input in its
     // visitor before any repair effects. Never use a historical-prefix capture.
-    template <class Visit> JournalRecoveryInput<File> recovery_input(Visit &&visit) && {
+    template <bool Stream = false, class Visit> JournalRecoveryInput<File> recovery_input(Visit &&visit) && {
         if (kept_) {
             throw JournalRecoveryRefused(RecoveryFault::untrusted_commit_boundary);
         }
@@ -560,14 +560,15 @@ template <files::File File> class JournalReader {
         detail::Checkpoint older{SlotSequence::of(0), detail::initial_position(headers_), {}};
         auto latest = older;
         detail::DiscardOutcomes discarded;
-        const auto result = detail::scan(
+        const auto result = detail::scan<false, Stream>(
             file_, headers_, checkpoints_, limit_, {}, discarded,
-            [&](const CommittedTransaction &transaction) {
-                std::invoke(visit, transaction);
+            [&](const auto &transaction, const auto &...range) {
+                std::invoke(visit, transaction, range...);
                 older = latest;
                 latest = {SlotSequence::of(1), transaction.end, transaction.id};
             },
-            pending_limits_);
+            pending_limits_, Stream ? detail::ScanMode::discard_payloads
+                                    : detail::ScanMode::retain_payloads);
         if (result.ended.end != JournalEnd::clean) {
             throw JournalDamaged(result.ended.found, result.ended.good_end);
         }
@@ -590,7 +591,7 @@ template <files::File File> class JournalReader {
     // a checked sealed checkpoint). Only the required suffix is decoded and
     // fingerprinted, plus bounded header/slot and exact seed-boundary evidence.
     // This never authorizes truncating prefix or suffix bytes.
-    template <class Visit>
+    template <bool Stream = false, class Visit>
     JournalRecoveryInput<File> recovery_input_from(const JournalPosition &seed,
                                                    std::optional<TransactionId> preceding,
                                                    Visit &&visit) && {
@@ -629,14 +630,15 @@ template <files::File File> class JournalReader {
         detail::Checkpoint older{SlotSequence::of(0), detail::initial_position(headers_), {}};
         detail::Checkpoint latest{SlotSequence::of(preceding ? 1 : 0), seed, preceding};
         detail::DiscardOutcomes discarded;
-        const auto scanned = detail::scan(
+        const auto scanned = detail::scan<false, Stream>(
             file_, headers_, checkpoints_, limit_, seed, discarded,
-            [&](const CommittedTransaction &transaction) {
-                std::invoke(visit, transaction);
+            [&](const auto &transaction, const auto &...range) {
+                std::invoke(visit, transaction, range...);
                 older = latest;
                 latest = {SlotSequence::of(1), transaction.end, transaction.id};
             },
-            pending_limits_);
+            pending_limits_, Stream ? detail::ScanMode::discard_payloads
+                                    : detail::ScanMode::retain_payloads);
         if (scanned.ended.end != JournalEnd::clean) {
             throw JournalDamaged(scanned.ended.found, scanned.ended.good_end);
         }

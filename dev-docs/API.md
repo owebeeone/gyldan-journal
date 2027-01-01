@@ -338,3 +338,13 @@ CRC-valid metadata is not a whole-history audit and cannot detect arbitrary
 corruption in bytes that have not been read. Iteration checks those frames.
 Checksums are corruption checks, not cryptographic tamper detection. Files'
 actual native durability limitations remain in its own validation report.
+
+### Checkpoint recovery with streamed records
+
+The rvalue reader operations `recovery_input<true>` and
+`recovery_input_from<true>` pass a commit summary and a borrowed record
+enumerator to the admission callback. Consume it synchronously and finish
+logical validation before returning. Record bytes are provisional until
+enumeration succeeds. The default visitor still gets owning transactions.
+Both forms retain the physical identity, protected-end, fingerprint and
+clean-tail checks. The seeded form still requires independent prefix proof.
