@@ -314,6 +314,14 @@ struct CommittedTransaction {
     JournalPosition end;
 };
 
+// No staged records are retained. A zero-length record still counts.
+struct CommitSummary {
+    TransactionId id;
+    bool has_records;
+    base::Bytes commit_body;
+    JournalPosition end;
+};
+
 struct JournalEnded {
     JournalEnd end;
     JournalPosition good_end;

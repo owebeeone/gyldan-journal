@@ -166,7 +166,8 @@ bool justified_commit_follows(const File &file, base::ByteOffset bad, base::Byte
 
 // An optional private index sink borrows validated frames for this invocation
 // only. Entries are provisional until the requested scan boundary is proven.
-template <files::File File, class Outcomes, class Visit, class Index = std::nullptr_t>
+template <bool Summaries = false, files::File File, class Outcomes, class Visit,
+          class Index = std::nullptr_t>
 ScanResult scan(const File &file, const Headers &headers, const Checkpoints &checkpoints,
                 base::ByteOffset limit, const std::optional<JournalPosition> &kept,
                 Outcomes &outcomes, Visit &&visit, const PendingLimits &limits,
@@ -287,6 +288,8 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                     index(state.first, at, std::as_const(frame), *chunk);
                 }
             }
+            // Every record, including an empty one, incurs a positive charge.
+            [[maybe_unused]] const bool has_records = state.record_charge != 0;
             auto records = std::move(state.records);
             finish(found);
             if (frame.next > cutoff) {
@@ -294,12 +297,17 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                 outcomes.insert_or_assign(chunk->transaction, Outcome::committed);
                 result.last_commit = end;
                 result.last_id = chunk->transaction;
-                base::Bytes body;
-                if (mode == ScanMode::retain_payloads) {
-                    body.assign(chunk->body.begin(), chunk->body.end());
+                if constexpr (Summaries) {
+                    std::invoke(visit, CommitSummary{chunk->transaction, has_records,
+                                                    {chunk->body.begin(), chunk->body.end()}, end});
+                } else {
+                    base::Bytes body;
+                    if (mode == ScanMode::retain_payloads) {
+                        body.assign(chunk->body.begin(), chunk->body.end());
+                    }
+                    std::invoke(visit, CommittedTransaction{chunk->transaction, std::move(records),
+                                                            std::move(body), end});
                 }
-                std::invoke(visit, CommittedTransaction{chunk->transaction, std::move(records),
-                                                        std::move(body), end});
             } else {
                 outcomes.erase(chunk->transaction);
             }
@@ -606,6 +614,17 @@ template <files::File File> class JournalReader {
         }
         return detail::scan(file_, headers_, checkpoints_, limit_, kept_, outcomes_,
                             std::forward<Visit>(visit), pending_limits_)
+            .ended;
+    }
+
+    // Same captured boundaries and pending limits as a full scan. This
+    // supplies physical evidence only, never a logical replay plan.
+    template <class Visit> JournalEnded for_each_commit_summary(Visit &&visit) {
+        outcomes_.clear();
+        detail::DiscardOutcomes discarded;
+        return detail::scan<true>(file_, headers_, checkpoints_, limit_, kept_, discarded,
+                                  std::forward<Visit>(visit), pending_limits_,
+                                  detail::ScanMode::discard_payloads)
             .ended;
     }
 

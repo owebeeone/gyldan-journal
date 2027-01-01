@@ -138,6 +138,13 @@ The default retains outcomes for `outcome_of`. Both modes enforce the same
 pending limits. Completed transactions release their pending charge, and
 the optional historical outcome index grows separately with the observed IDs.
 
+`for_each_commit_summary(visitor)` validates the same captured window,
+pending limits and protected tail. It discards outcomes and staged payloads.
+Each owning `CommitSummary` includes the transaction id, end position,
+commit body and `has_records`. Even a single zero-length record makes this
+flag true. This scan supports physical checks and control discovery.
+Logical replay still requires validation of the records themselves.
+
 `for_each_committed_prefix(visitor)` is explicitly historical dependency evidence.
 It validates frame/chunk checksums, sequencing and commit assembly from the same
 captured beginning/resume point and EOF, but does not require the unrelated later

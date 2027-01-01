@@ -476,12 +476,31 @@ TYPED_TEST(JournalContract, EmptyAndInterleavedTransactionsRoundTripAndReuseIds)
     EXPECT_EQ(result[2].commit_body, bytes("body"));
     EXPECT_EQ(result[3].commit_body, bytes("reuse"));
     EXPECT_EQ(scan.outcome_of(tx(1)), j::Outcome::committed);
+    std::vector<j::CommitSummary> summaries;
+    EXPECT_EQ(scan.for_each_commit_summary([&](auto row) {
+                  summaries.push_back(std::move(row));
+              }).end, j::JournalEnd::clean);
+    ASSERT_EQ(summaries.size(), result.size());
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        EXPECT_EQ(summaries[i].id, result[i].id);
+        EXPECT_EQ(summaries[i].end, result[i].end);
+        EXPECT_EQ(summaries[i].commit_body, result[i].commit_body);
+        EXPECT_EQ(summaries[i].has_records, !result[i].records.empty());
+    }
+    EXPECT_EQ(scan.outcome_of(tx(1)), j::Outcome::unknown);
     EXPECT_EQ(j::JournalPosition::decode(first.encode()), first);
     auto from = j::JournalReader<typename TestFixture::File>::open_from(
         this->folder.open(this->filename), first);
     std::vector<j::TransactionId> ids;
     from.for_each_committed([&](const auto &transaction) { ids.push_back(transaction.id); });
     EXPECT_EQ(ids, (std::vector{tx(3), tx(1), tx(1)}));
+    std::size_t next = 1;
+    EXPECT_EQ(from.for_each_commit_summary([&](const auto &row) {
+                  const auto &expected = result.at(next++);
+                  EXPECT_EQ(row.end, expected.end);
+                  EXPECT_EQ(row.has_records, !expected.records.empty());
+              }).end, j::JournalEnd::clean);
+    EXPECT_EQ(next, result.size());
     EXPECT_EQ(from.outcome_of(tx(2)), j::Outcome::unknown);
 }
 
@@ -1071,6 +1090,10 @@ TEST_F(MemoryJournal, PendingRecordLimitRefusesBatchBeforeAnyNewAppend) {
     constexpr j::PendingLimits restricted{.record_bytes = limits.record_bytes - 1};
     auto from_start =
         j::JournalReader<File>::open_from(file, this->reader().beginning_position(), restricted);
+    EXPECT_EQ(gyldan::testing::reason_of(
+                  &j::JournalLimit::fault,
+                  [&] { from_start.for_each_commit_summary([](const auto &) {}); }),
+              j::LimitFault::pending_records);
     EXPECT_EQ(gyldan::testing::reason_of(
                   &j::JournalLimit::fault,
                   [&] { from_start.for_each_committed_prefix([](const auto &) {}); }),
