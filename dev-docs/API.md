@@ -145,6 +145,18 @@ commit body and `has_records`. Even a single zero-length record makes this
 flag true. This scan supports physical checks and control discovery.
 Logical replay still requires validation of the records themselves.
 
+`for_each_record_stream(visitor)` passes a summary and a borrowed
+enumerator. Call `enumerate(consume)` inside the visitor to receive a
+byte view per record. The enumerator expires at visitor return and each
+view expires at consumer return. The reader revisits the attempt's
+first frame through the frame preceding commit, skipping interleaved
+attempts. It checks chunk sequence and count, frame checksums and an
+aggregate CRC32C covering matching frame positions, numbers, lengths
+and payloads. Treat the records as provisional until enumeration returns
+successfully. An interrupted enumeration supplies no proof. Interleaved
+attempts can cause repeated frame reads. The corresponding
+`for_each_record_stream_prefix` has the historical restrictions below.
+
 `for_each_committed_prefix(visitor)` is explicitly historical dependency evidence.
 It validates frame/chunk checksums, sequencing and commit assembly from the same
 captured beginning/resume point and EOF, but does not require the unrelated later

@@ -76,6 +76,7 @@ struct Assembly {
     bool prior = false;
     base::ByteOffset first = base::ByteOffset::zero();
     std::size_t record_charge = 0;
+    base::Crc32c record_crc;
     std::vector<base::Bytes> records;
 };
 
@@ -164,9 +165,56 @@ bool justified_commit_follows(const File &file, base::ByteOffset bad, base::Byte
     return false;
 }
 
+inline void add_record_frame(base::Crc32c &crc, base::ByteOffset at, const FrameRead &frame) {
+    for (auto value : {raw(at), raw(*frame.number), static_cast<std::uint64_t>(frame.payload.size())}) {
+        std::array<std::uint8_t, 8> bytes{};
+        for (auto &byte : bytes) {
+            byte = static_cast<std::uint8_t>(value);
+            value >>= 8;
+        }
+        crc.add(bytes);
+    }
+    crc.add(frame.payload);
+}
+
+template <files::File File> struct RecordRange {
+    const File &file;
+    base::ByteOffset first;
+    base::ByteOffset end;
+    TransactionId transaction;
+    std::uint32_t count;
+    base::Checksum32 checksum;
+
+    template <class Consumer> void operator()(Consumer &&consume) const {
+        base::Crc32c crc;
+        auto cursor = first;
+        std::uint32_t ordinal = 0;
+        while (cursor < end) {
+            const auto part = read_frame(file, cursor, end);
+            const auto row = decode_chunk_view(part.payload);
+            if (!part.number || !row) {
+                throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+            }
+            if (row->transaction == transaction) {
+                if (row->kind != ChunkKind::records || raw(row->index) != ordinal ||
+                    ordinal == count) {
+                    throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+                }
+                ++ordinal;
+                add_record_frame(crc, cursor, part);
+                row->visit_records(consume);
+            }
+            cursor = part.next;
+        }
+        if (ordinal != count || crc.value() != checksum) {
+            throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+        }
+    }
+};
+
 // An optional private index sink borrows validated frames for this invocation
 // only. Entries are provisional until the requested scan boundary is proven.
-template <bool Summaries = false, files::File File, class Outcomes, class Visit,
+template <bool Summaries = false, bool Stream = false, files::File File, class Outcomes, class Visit,
           class Index = std::nullptr_t>
 ScanResult scan(const File &file, const Headers &headers, const Checkpoints &checkpoints,
                 base::ByteOffset limit, const std::optional<JournalPosition> &kept,
@@ -262,6 +310,9 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                 pending_record_charge =
                     charge_pending_records(pending_record_charge, added, limits);
                 state.record_charge += added;
+                if constexpr (Stream) {
+                    add_record_frame(state.record_crc, at, frame);
+                }
                 if constexpr (!std::is_same_v<Index, std::nullptr_t>) {
                     index(state.first, at, std::as_const(frame), *chunk);
                 }
@@ -290,6 +341,8 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
             }
             // Every record, including an empty one, incurs a positive charge.
             [[maybe_unused]] const bool has_records = state.record_charge != 0;
+            [[maybe_unused]] const auto first = state.first;
+            [[maybe_unused]] const auto checksum = state.record_crc.value();
             auto records = std::move(state.records);
             finish(found);
             if (frame.next > cutoff) {
@@ -297,7 +350,15 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                 outcomes.insert_or_assign(chunk->transaction, Outcome::committed);
                 result.last_commit = end;
                 result.last_id = chunk->transaction;
-                if constexpr (Summaries) {
+                if constexpr (Stream) {
+                    // No pointer into the active table survives finish(). The
+                    // callback borrows the captured file only until it returns.
+                    const RecordRange<File> enumerate{file, first, at, chunk->transaction,
+                                                      raw(chunk->records_chunks), checksum};
+                    std::invoke(visit, CommitSummary{chunk->transaction, has_records,
+                                                    {chunk->body.begin(), chunk->body.end()}, end},
+                                enumerate);
+                } else if constexpr (Summaries) {
                     std::invoke(visit, CommitSummary{chunk->transaction, has_records,
                                                     {chunk->body.begin(), chunk->body.end()}, end});
                 } else {
@@ -626,6 +687,25 @@ template <files::File File> class JournalReader {
                                   std::forward<Visit>(visit), pending_limits_,
                                   detail::ScanMode::discard_payloads)
             .ended;
+    }
+
+    // Enumerate borrowed records only inside the visitor. Until enumeration
+    // completes successfully the consumer must treat all rows as provisional.
+    template <class Visit> JournalEnded for_each_record_stream(Visit &&visit) {
+        outcomes_.clear();
+        detail::DiscardOutcomes discarded;
+        return detail::scan<false, true>(file_, headers_, checkpoints_, limit_, kept_, discarded,
+                                        std::forward<Visit>(visit), pending_limits_,
+                                        detail::ScanMode::discard_payloads).ended;
+    }
+
+    template <class Visit> JournalEnded for_each_record_stream_prefix(Visit &&visit) {
+        outcomes_.clear();
+        detail::DiscardOutcomes discarded;
+        const detail::Checkpoints historical{{}, false};
+        return detail::scan<false, true>(file_, headers_, historical, limit_, kept_, discarded,
+                                        std::forward<Visit>(visit), pending_limits_,
+                                        detail::ScanMode::discard_payloads).ended;
     }
 
     // Historical dependency evidence only: validate this captured prefix's

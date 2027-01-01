@@ -501,7 +501,36 @@ TYPED_TEST(JournalContract, EmptyAndInterleavedTransactionsRoundTripAndReuseIds)
                   EXPECT_EQ(row.has_records, !expected.records.empty());
               }).end, j::JournalEnd::clean);
     EXPECT_EQ(next, result.size());
+    next = 1;
+    EXPECT_EQ(from.for_each_record_stream([&](const auto &row, const auto &enumerate) {
+                  const auto &expected = result.at(next++);
+                  std::vector<b::Bytes> records;
+                  enumerate([&](b::ByteView bytes) {
+                      records.emplace_back(bytes.begin(), bytes.end());
+                  });
+                  EXPECT_EQ(records, expected.records);
+                  EXPECT_EQ(row.end, expected.end);
+                  EXPECT_EQ(row.commit_body, expected.commit_body);
+              }).end, j::JournalEnd::clean);
+    EXPECT_EQ(next, result.size());
     EXPECT_EQ(from.outcome_of(tx(2)), j::Outcome::unknown);
+}
+
+TYPED_TEST(JournalContract, StreamDetectsReplacedPayloadWithValidFrameChecksum) {
+    this->create();
+    auto writer = this->writer({Count::bytes(1)});
+    const auto start = writer.position();
+    auto attempt = writer.begin(tx(1));
+    attempt.add(b::view_of("old"));
+    attempt.commit({});
+    auto file = this->folder.open(this->filename);
+    auto scan = this->reader();
+    EXPECT_THROW(scan.for_each_record_stream([&](const auto &, const auto &enumerate) {
+        const auto replacement = j::encode_frame(j::detail::PositionAccess::next(start),
+            j::encode_records(tx(1), j::ChunkIndex::of(0), {bytes("new")}));
+        file.write_at(j::detail::PositionAccess::end(start), replacement);
+        enumerate([](b::ByteView) {});
+    }), j::JournalRecoveryRefused);
 }
 
 TYPED_TEST(JournalContract, RollbackDestructionAndIncompleteTransactionsNeverCommit) {
