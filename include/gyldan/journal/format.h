@@ -101,6 +101,7 @@ inline base::Bytes chunk_prefix(TransactionId id, ChunkIndex index, ChunkKind ki
     bytes[20] = static_cast<std::uint8_t>(kind);
     return bytes;
 }
+
 template <class Range>
 inline base::Bytes encode_record_range(TransactionId id, ChunkIndex index, const Range &records) {
     std::size_t size = chunk_header + 4;
@@ -162,19 +163,24 @@ struct ChunkView {
     }
 
     // Only called on a records body that decode_chunk_view validated.
-    void append_records(std::vector<base::Bytes> &records) const {
-        const auto required = records.size() + record_count;
-        if (required > records.capacity()) {
-            records.reserve(std::max(required, records.capacity() * 2));
-        }
+    template <class Visitor> void visit_records(Visitor &&visit) const {
         std::size_t at = 0;
         for (std::size_t n = 0; n < record_count; ++n) {
             const auto size = static_cast<std::size_t>(get(body, at, 4));
             at += 4;
             const auto bytes = body.subspan(at, size);
-            records.emplace_back(bytes.begin(), bytes.end());
+            visit(bytes);
             at += size;
         }
+    }
+
+    void append_records(std::vector<base::Bytes> &records) const {
+        const auto required = records.size() + record_count;
+        if (required > records.capacity()) {
+            records.reserve(std::max(required, records.capacity() * 2));
+        }
+        visit_records(
+            [&](base::ByteView bytes) { records.emplace_back(bytes.begin(), bytes.end()); });
     }
 };
 

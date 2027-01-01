@@ -164,11 +164,13 @@ bool justified_commit_follows(const File &file, base::ByteOffset bad, base::Byte
     return false;
 }
 
-template <files::File File, class Outcomes, class Visit>
+// An optional private index sink borrows validated frames for this invocation
+// only. Entries are provisional until the requested scan boundary is proven.
+template <files::File File, class Outcomes, class Visit, class Index = std::nullptr_t>
 ScanResult scan(const File &file, const Headers &headers, const Checkpoints &checkpoints,
                 base::ByteOffset limit, const std::optional<JournalPosition> &kept,
                 Outcomes &outcomes, Visit &&visit, const PendingLimits &limits,
-                ScanMode mode = ScanMode::retain_payloads) {
+                ScanMode mode = ScanMode::retain_payloads, Index &&index = nullptr) {
     auto at = kept ? PositionAccess::resume(*kept) : headers.data;
     auto expected = kept ? PositionAccess::resume_frame(*kept) : headers.journal.first_frame;
     const auto cutoff = kept ? PositionAccess::end(*kept) : headers.data;
@@ -259,6 +261,9 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
                 pending_record_charge =
                     charge_pending_records(pending_record_charge, added, limits);
                 state.record_charge += added;
+                if constexpr (!std::is_same_v<Index, std::nullptr_t>) {
+                    index(state.first, at, std::as_const(frame), *chunk);
+                }
                 if (mode == ScanMode::retain_payloads) {
                     chunk->append_records(state.records);
                 }
@@ -276,6 +281,11 @@ ScanResult scan(const File &file, const Headers &headers, const Checkpoints &che
         } else {
             if (!state.prior && !matches_commit(*chunk, state)) {
                 return stop(Found::commit_mismatch);
+            }
+            if constexpr (!std::is_same_v<Index, std::nullptr_t>) {
+                if (frame.next > cutoff) {
+                    index(state.first, at, std::as_const(frame), *chunk);
+                }
             }
             auto records = std::move(state.records);
             finish(found);
