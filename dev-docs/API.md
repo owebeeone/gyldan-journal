@@ -348,3 +348,16 @@ logical validation before returning. Record bytes are provisional until
 enumeration succeeds. The default visitor still gets owning transactions.
 Both forms retain the physical identity, protected-end, fingerprint and
 clean-tail checks. The seeded form still requires independent prefix proof.
+
+### Selected record locations
+
+On pinnable files the borrowed enumerator can create an index retaining
+the opened file. During located enumeration use keep with the original
+offset and corresponding record bytes. Keep only selected rows. Discard the
+index on unsuccessful enumeration. Once complete, freeze the index before
+sharing it and supply a separate Window for each traversal. Read ordinals
+are zero-based among kept records. The returned view borrows the window
+until its next read. Keep the validated pinned range immutable through
+application. Normal index() lookups use offsets and lengths. The explicit
+diagnostic index<true>() compares selected bytes by CRC32C in tests.
+No index data is persisted.

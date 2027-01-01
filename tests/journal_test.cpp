@@ -525,6 +525,26 @@ TYPED_TEST(JournalContract, StreamDetectsReplacedPayloadWithValidFrameChecksum) 
     attempt.commit({});
     auto file = this->folder.open(this->filename);
     auto scan = this->reader();
+    if constexpr (f::PinnableFile<typename TestFixture::File>) {
+        std::function<b::Bytes()> load;
+        this->reader().for_each_record_stream([&](const auto &, const auto &range) {
+            const auto index = range.template index<true>();
+            range.located([&](b::ByteView data, Offset at) { index->keep(at, data); });
+            load = [index] {
+                typename std::remove_reference_t<decltype(*index)>::Window window;
+                const auto data = index->read(0, window);
+                return b::Bytes(data.begin(), data.end());
+            };
+        });
+        EXPECT_EQ(load(), bytes("old"));
+        const auto replacement = j::encode_frame(j::detail::PositionAccess::next(start),
+            j::encode_records(tx(1), j::ChunkIndex::of(0), {bytes("new")}));
+        file.write_at(j::detail::PositionAccess::end(start), replacement);
+        EXPECT_THROW(load(), j::JournalRecoveryRefused);
+        file.write_at(j::detail::PositionAccess::end(start),
+            j::encode_frame(j::detail::PositionAccess::next(start),
+                j::encode_records(tx(1), j::ChunkIndex::of(0), {bytes("old")})));
+    }
     EXPECT_THROW(scan.for_each_record_stream([&](const auto &, const auto &enumerate) {
         const auto replacement = j::encode_frame(j::detail::PositionAccess::next(start),
             j::encode_records(tx(1), j::ChunkIndex::of(0), {bytes("new")}));

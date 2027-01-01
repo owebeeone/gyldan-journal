@@ -1,4 +1,6 @@
 #pragma once
+#include <memory>
+#include <type_traits>
 #include <gyldan/journal/checkpoint.h>
 
 namespace gyldan::journal {
@@ -177,6 +179,66 @@ inline void add_record_frame(base::Crc32c &crc, base::ByteOffset at, const Frame
     crc.add(frame.payload);
 }
 
+// Locations are produced only during a checked scan. Each cursor owns
+// its own read-ahead window and shares the original physical file pin.
+template <files::PinnableFile File, bool Diagnose> class RecordIndex {
+    using Offset = base::ByteOffset;
+    using Count = base::ByteCount;
+    struct Empty {};
+    struct Location {
+        Offset at;
+        std::uint32_t size;
+        std::conditional_t<Diagnose, base::Checksum32, Empty> checksum;
+    };
+    File file_;
+    Offset end_;
+    std::vector<Location> locations_;
+
+  public:
+    RecordIndex(const File &file, Offset end) : file_(file.pin()), end_(end) {}
+
+    void keep(Offset at, base::ByteView bytes) {
+        const auto size = static_cast<std::uint32_t>(bytes.size());
+        if constexpr (Diagnose) {
+            base::Crc32c crc;
+            crc.add(bytes);
+            locations_.push_back({at, size, crc.value()});
+        } else {
+            locations_.push_back({at, size, {}});
+        }
+    }
+
+    struct Window {
+        Offset at = Offset::zero();
+        base::Bytes bytes;
+    };
+
+    base::ByteView read(std::size_t index, Window &window) const {
+        const auto &row = locations_.at(index);
+        const auto size = Count::bytes(row.size);
+        if (row.at < window.at ||
+            row.at + size > window.at + Count::bytes(window.bytes.size())) {
+            const auto amount = std::min(distance(row.at, end_),
+                                         std::max(size, Count::bytes(64 * 1024)));
+            auto bytes = file_.read(row.at, amount);
+            if (bytes.size() != raw(amount)) {
+                throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+            }
+            window = {row.at, std::move(bytes)};
+        }
+        const auto bytes = base::ByteView(window.bytes).subspan(
+            static_cast<std::size_t>(raw(distance(window.at, row.at))), row.size);
+        if constexpr (Diagnose) {
+            base::Crc32c crc;
+            crc.add(bytes);
+            if (crc.value() != row.checksum) {
+                throw JournalRecoveryRefused(RecoveryFault::recovery_input_changed);
+            }
+        }
+        return bytes;
+    }
+};
+
 template <files::File File> struct RecordRange {
     const File &file;
     base::ByteOffset first;
@@ -185,7 +247,17 @@ template <files::File File> struct RecordRange {
     std::uint32_t count;
     base::Checksum32 checksum;
 
+    // Production uses the validated immutable source. Tests can opt in to
+    // detecting violations of that contract during direct record lookup.
+    template <bool Diagnose = false> auto index() const requires files::PinnableFile<File> {
+        return std::make_shared<RecordIndex<File, Diagnose>>(file, end);
+    }
+
     template <class Consumer> void operator()(Consumer &&consume) const {
+        located([&](base::ByteView bytes, base::ByteOffset) { consume(bytes); });
+    }
+
+    template <class Consumer> void located(Consumer &&consume) const {
         base::Crc32c crc;
         auto cursor = first;
         std::uint32_t ordinal = 0;
@@ -202,7 +274,10 @@ template <files::File File> struct RecordRange {
                 }
                 ++ordinal;
                 add_record_frame(crc, cursor, part);
-                row->visit_records(consume);
+                row->visit_records([&](base::ByteView bytes) {
+                    const auto relative = static_cast<std::size_t>(bytes.data() - part.payload.data());
+                    consume(bytes, cursor + base::ByteCount::bytes(frame_header + relative));
+                });
             }
             cursor = part.next;
         }
