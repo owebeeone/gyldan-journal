@@ -1,4 +1,5 @@
 #pragma once
+#include <cassert>
 #include <memory>
 #include <type_traits>
 #include <gyldan/journal/checkpoint.h>
@@ -228,6 +229,8 @@ template <files::PinnableFile File, bool Diagnose> class RecordIndex {
   private:
     base::ByteView read_location(const Location &row, Window &window) const {
         const auto size = Count::bytes(row.size);
+        // The validated scan and its directory must agree on the captured extent.
+        assert(row.at <= end_ && size <= distance(row.at, end_));
         if (row.at < window.at ||
             row.at + size > window.at + Count::bytes(window.bytes.size())) {
             const auto amount = std::min(distance(row.at, end_),
