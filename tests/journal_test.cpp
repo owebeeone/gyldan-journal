@@ -516,6 +516,40 @@ TYPED_TEST(JournalContract, EmptyAndInterleavedTransactionsRoundTripAndReuseIds)
     EXPECT_EQ(from.outcome_of(tx(2)), j::Outcome::unknown);
 }
 
+TYPED_TEST(JournalContract, StreamReadsLocatedRecordsAfterReaderRelease) {
+    if constexpr (f::PinnableFile<typename TestFixture::File>) {
+        this->create();
+        const std::vector<b::Bytes> records{bytes("first"), {}, b::Bytes(65537, 42)};
+        {
+            auto writer = this->writer({Count::bytes(1)});
+            auto attempt = writer.begin(tx(1));
+            for (const auto &record : records) {
+                attempt.add(record);
+            }
+            attempt.commit({});
+        }
+        std::vector<std::pair<Offset, std::uint32_t>> locations;
+        std::function<void()> verify;
+        const auto scan = this->reader().for_each_record_stream([&](const auto &, const auto &range) {
+            const auto pin = range.index();
+            range.located([&](b::ByteView data, Offset at) {
+                locations.emplace_back(at, static_cast<std::uint32_t>(data.size()));
+            });
+            verify = [&, pin] {
+                typename std::remove_reference_t<decltype(*pin)>::Window window;
+                for (const auto i : {2U, 0U, 1U, 2U}) {
+                    const auto [at, size] = locations.at(i);
+                    const auto data = pin->read_at(at, size, window);
+                    EXPECT_EQ(b::Bytes(data.begin(), data.end()), records.at(i));
+                }
+            };
+        });
+        ASSERT_EQ(scan.end, j::JournalEnd::clean);
+        ASSERT_EQ(locations.size(), records.size());
+        verify();
+    }
+}
+
 TYPED_TEST(JournalContract, StreamDetectsReplacedPayloadWithValidFrameChecksum) {
     this->create();
     auto writer = this->writer({Count::bytes(1)});

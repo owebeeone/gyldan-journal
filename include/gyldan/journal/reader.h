@@ -214,7 +214,19 @@ template <files::PinnableFile File, bool Diagnose> class RecordIndex {
     };
 
     base::ByteView read(std::size_t index, Window &window) const {
-        const auto &row = locations_.at(index);
+        return read_location(locations_.at(index), window);
+    }
+
+    // Use only locations returned by located() on this immutable range.
+    // The caller can page those locations independently of the file pin.
+    base::ByteView read_at(Offset at, std::uint32_t size, Window &window) const
+        requires (!Diagnose)
+    {
+        return read_location({at, size, {}}, window);
+    }
+
+  private:
+    base::ByteView read_location(const Location &row, Window &window) const {
         const auto size = Count::bytes(row.size);
         if (row.at < window.at ||
             row.at + size > window.at + Count::bytes(window.bytes.size())) {
